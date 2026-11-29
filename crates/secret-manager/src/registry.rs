@@ -4,14 +4,13 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::io::{validate_ident, validate_slug};
-use crate::pkl;
+use crate::pkl::{self, validate_with_official_pkl_with_bin};
 use crate::render::nix_string;
 
 #[derive(Subcommand, Debug)]
@@ -250,7 +249,7 @@ impl RunnerEnvAddArgs {
         self.run_with_validator(validate_with_official_pkl)
     }
 
-    fn run_with_validator(self, validate: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    fn run_with_validator(self, validate: impl Fn(&Path, &str) -> Result<()>) -> Result<()> {
         validate_slug(&self.id)?;
         validate_runner_env(&self.env)?;
         validate_secret_path(&self.secret)?;
@@ -496,39 +495,8 @@ fn acquire_registry_lock(registry_path: &Path) -> Result<RegistryLock> {
     }
 }
 
-fn validate_with_official_pkl(path: &Path) -> Result<()> {
-    validate_with_official_pkl_with_bin(path, Path::new("pkl"))
-}
-
-fn validate_with_official_pkl_with_bin(path: &Path, bin: &Path) -> Result<()> {
-    // Do not let a custom output.value hide scopes from Pkl's lazy type checks.
-    let output = Command::new(bin)
-        .args([
-            "eval",
-            "-f",
-            "json",
-            "-x",
-            "new JsonRenderer {}.renderDocument(List(this, scopes))",
-            "--",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| {
-            format!(
-                "could not run `pkl` to validate {}; install the official Pkl CLI and ensure `pkl` is on PATH",
-                path.display()
-            )
-        })?;
-    if !output.status.success() {
-        bail!(
-            "`pkl eval` rejected {} ({}); fix the Pkl error before retrying:\n{}",
-            path.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
+fn validate_with_official_pkl(path: &Path, candidate: &str) -> Result<()> {
+    validate_with_official_pkl_with_bin(path, candidate, Path::new("pkl"))
 }
 
 fn update_and_validate_pkl_registry(
@@ -538,7 +506,7 @@ fn update_and_validate_pkl_registry(
     scope_exists: bool,
     args: &RunnerEnvAddArgs,
     instances: &[String],
-    validate: impl Fn(&Path) -> Result<()>,
+    validate: impl Fn(&Path, &str) -> Result<()>,
 ) -> Result<()> {
     let existing_perms = fs::metadata(path)
         .with_context(|| format!("inspecting permissions of {}", path.display()))?
@@ -622,7 +590,7 @@ fn update_and_validate_pkl_registry(
             .with_context(|| format!("preserving permissions on {}", path.display()))?;
         temp.as_file().sync_all()?;
 
-        let updated = match validate(temp.path())
+        let updated = match validate(path, &candidate)
             .and_then(|()| load_registry(temp.path()))
             .with_context(|| format!("validating updated registry for {}", path.display()))
         {
@@ -2134,7 +2102,7 @@ mod tests {
                     .contains_key("second-token"),
                 "missing second-token in {file} scope {expected_scope}"
             );
-            validate_with_official_pkl(&path).unwrap();
+            validate_with_official_pkl(&path, &fs::read_to_string(&path).unwrap()).unwrap();
         }
     }
 
@@ -2148,7 +2116,7 @@ mod tests {
         );
         fs::write(dir.path().join("Constrained.pkl"), constrained).unwrap();
         let path = dir.path().join("registry.pkl");
-        let initial = b"amends \"Constrained.pkl\"\noutput { value = \"ignored\" }\n";
+        let initial = b"amends \"Constrained.pkl\"\noutput { value = new Dynamic {} }\n";
         fs::write(&path, initial).unwrap();
         let args = |id: &str| RunnerEnvAddArgs {
             registry: path.clone(),
@@ -2176,10 +2144,14 @@ mod tests {
         assert_unchanged();
 
         let err = args("safe-demo")
-            .run_with_validator(|candidate| {
-                assert_eq!(candidate.extension().unwrap(), "pkl");
-                assert_eq!(candidate.parent().unwrap(), path.parent().unwrap());
-                validate_with_official_pkl_with_bin(candidate, &dir.path().join("missing-pkl"))
+            .run_with_validator(|target, candidate| {
+                assert_eq!(target, path.canonicalize().unwrap());
+                assert!(candidate.contains("safe-demo"));
+                validate_with_official_pkl_with_bin(
+                    target,
+                    candidate,
+                    &dir.path().join("missing-pkl"),
+                )
             })
             .unwrap_err();
         assert!(
@@ -2194,7 +2166,90 @@ mod tests {
                 .encrypted
                 .contains_key("safe-demo")
         );
-        validate_with_official_pkl(&path).unwrap();
+        validate_with_official_pkl(&path, &fs::read_to_string(&path).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn runner_env_add_validates_using_the_final_file_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("uri #%?");
+        fs::create_dir(&parent).unwrap();
+        let schema_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let schema = format!(
+            "import \"pkl:reflect\"\n{}",
+            fs::read_to_string(schema_path).unwrap()
+        );
+        let path = parent.join("registry.pkl");
+        let initial = "amends \"SecretRegistry.pkl\"\n";
+        for (negation, suffix) in [
+            ("!", "/registry.pkl"),
+            ("", "/uri%20%23%25%3F/registry.pkl"),
+        ] {
+            let constrained = schema.replace(
+                "scopes: Mapping<String, EnvRegistry>",
+                &format!(
+                    "scopes: Mapping<String, EnvRegistry>(isEmpty || {negation}reflect.moduleOf(module).uri.endsWith(\"{suffix}\"))"
+                ),
+            );
+            fs::write(parent.join("SecretRegistry.pkl"), constrained).unwrap();
+            fs::write(&path, initial).unwrap();
+            let result = RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "demo-token".into(),
+                secret: "age/secrets/demo.age".into(),
+                env: "DEMO_TOKEN_FILE".into(),
+                scope: Some("team".into()),
+                instances: vec!["runnerA".into()],
+            }
+            .run();
+            if negation == "!" {
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains("Type constraint"), "{err:#}");
+                assert_eq!(fs::read(&path).unwrap(), initial.as_bytes());
+            } else {
+                result.unwrap();
+                assert!(
+                    load_registry(&path).unwrap().scopes["team"]
+                        .encrypted
+                        .contains_key("demo-token")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runner_env_add_allows_non_string_mapping_keys_and_custom_output_renderers() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        fs::copy(schema, dir.path().join("SecretRegistry.pkl")).unwrap();
+        let path = dir.path().join("registry.pkl");
+        for output in [
+            "",
+            "output { renderer = new JsonRenderer {}; value = new Dynamic { label = trace(\"ok\") } }\n",
+        ] {
+            fs::write(
+                &path,
+                format!("import \"SecretRegistry.pkl\" as S\nreports = new Mapping {{ [1] = \"one\" }}\n{output}"),
+            )
+            .unwrap();
+            RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "demo-token".into(),
+                secret: "age/secrets/demo.age".into(),
+                env: "DEMO_TOKEN_FILE".into(),
+                scope: Some("team".into()),
+                instances: vec!["runnerA".into()],
+            }
+            .run()
+            .unwrap();
+            assert!(
+                load_registry(&path).unwrap().scopes["team"]
+                    .encrypted
+                    .contains_key("demo-token")
+            );
+            validate_with_official_pkl(&path, &fs::read_to_string(&path).unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -2614,7 +2669,7 @@ mod tests {
             .run()
             .expect_err(name);
             assert!(
-                format!("{err:#}").contains("`pkl eval` rejected")
+                format!("{err:#}").contains("`pkl server` rejected")
                     || err.to_string().starts_with("evaluate "),
                 "{name}: unexpected err: {err:#}"
             );

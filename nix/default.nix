@@ -440,6 +440,18 @@ nix-manager-core.lib.mkManagerOutputs {
           source = "age/secrets/bad.age";
           manageDir = true;
         })).success;
+      shellActivePathsBlocked = builtins.all (path:
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          inherit path;
+          name = "bad-shell-path";
+          source = "age/secrets/bad.age";
+        })).success) [
+        "/run/secret-manager/demo/token$USER"
+        "/run/secret-manager/demo/token`id`"
+        "/run/secret-manager/demo dir/token"
+        "/run/secret-manager/demo/token\"quoted\""
+        "/run/secret-manager/demo/token'quoted'"
+      ];
       sharedRootBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-root";
@@ -670,6 +682,7 @@ nix-manager-core.lib.mkManagerOutputs {
         group = "root";
       };
       assert nonCanonicalPathBlocked;
+      assert shellActivePathsBlocked;
       assert sharedRootBlocked;
       assert groupWritableDirBlocked;
       assert worldWritableDirBlocked;

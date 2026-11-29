@@ -656,6 +656,9 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): `source` (rekeyFile) is required";
     assert lib.assertMsg (isCanonicalAbsPath pathStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
+    # Agenix interpolates this path into a double-quoted activation script argument.
+    assert lib.assertMsg (builtins.match "/[A-Za-z0-9._/@:+-]+" pathStr != null)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must contain only shell-safe characters (letters, digits, and `._/@:+-`)";
     assert lib.assertMsg (pathStr != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
     assert lib.assertMsg (!(isAgenixGenerationPath pathStr))
