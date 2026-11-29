@@ -29,8 +29,9 @@ nix-manager-core.lib.mkManagerOutputs {
     pkgs.rage
     pkgs.gnupg
     pkgs.gh
+    pkgs.pkl
   ];
-  extraDevShellPackages = pkgs: [pkgs.gnupg pkgs.openssl];
+  extraDevShellPackages = pkgs: [pkgs.gnupg pkgs.openssl pkgs.pkl];
   extraOutputs = {
     lib,
     forAllSystems,
@@ -1029,7 +1030,7 @@ nix-manager-core.lib.mkManagerOutputs {
           });
         nextest = cargo.craneLib.cargoNextest (testArgs
           // {
-            nativeBuildInputs = [pkgs.git pkgs.openssl pkgs.rage pkgs.gnupg pkgs.minisign pkgs.whois];
+            nativeBuildInputs = [pkgs.git pkgs.openssl pkgs.rage pkgs.gnupg pkgs.minisign pkgs.whois pkgs.pkl];
             # reqwest loads system roots at client construction, even for localhost HTTP tests.
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
             partitions = 1;
