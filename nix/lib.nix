@@ -687,6 +687,7 @@
     validName =
       builtins.isString name
       && name != ""
+      && builtins.stringLength name <= 255
       && name != "."
       && name != ".."
       && builtins.match "[A-Za-z0-9._-]+" name != null;

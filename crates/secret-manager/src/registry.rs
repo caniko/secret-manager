@@ -881,6 +881,28 @@ fn find_plain_inheritance_uri(cleaned: &str, path: &Path) -> Result<Option<Strin
     Ok(found)
 }
 
+fn has_local_or_abstract_modifier_before(cleaned: &str, class_pos: usize) -> bool {
+    let bytes = cleaned.as_bytes();
+    let mut k = class_pos;
+    loop {
+        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        let end = k;
+        while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+            k -= 1;
+        }
+        if k == end {
+            return false;
+        }
+        match &cleaned[k..end] {
+            "local" | "abstract" => return true,
+            "open" | "external" | "hidden" | "fixed" => continue,
+            _ => return false,
+        }
+    }
+}
+
 fn has_pkl_class_decl(cleaned: &str, class_name: &str) -> bool {
     let bytes = cleaned.as_bytes();
     let mut i = 0;
@@ -905,6 +927,7 @@ fn has_pkl_class_decl(cleaned: &str, class_name: &str) -> bool {
             && at_word_start
             && cleaned[i..].starts_with("class")
             && is_ident_boundary_byte(bytes.get(i + "class".len()))
+            && !has_local_or_abstract_modifier_before(cleaned, i)
         {
             let mut j = i + "class".len();
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -1560,6 +1583,43 @@ fn is_pkl_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Reject import aliases that shadow Pkl built-ins or keywords referenced by
+/// generated snippets (`Mapping`, `Listing`, `String`, etc.).
+fn is_reserved_pkl_alias(alias: &str) -> bool {
+    matches!(
+        alias,
+        "Any"
+            | "Boolean"
+            | "DataSize"
+            | "Duration"
+            | "Dynamic"
+            | "Float"
+            | "Int"
+            | "List"
+            | "Listing"
+            | "Map"
+            | "Mapping"
+            | "Module"
+            | "Null"
+            | "Object"
+            | "Pair"
+            | "Regex"
+            | "Set"
+            | "String"
+            | "Typed"
+            | "false"
+            | "module"
+            | "new"
+            | "nothing"
+            | "null"
+            | "outer"
+            | "super"
+            | "this"
+            | "true"
+            | "unknown"
+    )
+}
+
 fn is_ident_boundary_byte(b: Option<&u8>) -> bool {
     b.is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || *b >= 0x80))
 }
@@ -1699,9 +1759,12 @@ fn candidate_class_prefixes(current: &str, path: &Path) -> Result<Vec<CandidateP
                         j += 1;
                     }
                     let alias = &stripped[alias_start..j];
-                    if !is_pkl_ident(alias) || !is_ident_boundary_byte(bytes.get(j)) {
+                    if !is_pkl_ident(alias)
+                        || !is_ident_boundary_byte(bytes.get(j))
+                        || is_reserved_pkl_alias(alias)
+                    {
                         bail!(
-                            "unsupported Pkl `import ... as` alias syntax in {}; edit the registry manually",
+                            "unsupported Pkl `import ... as` alias `{alias}` in {}; edit the registry manually",
                             path.display()
                         );
                     }
@@ -1710,7 +1773,7 @@ fn candidate_class_prefixes(current: &str, path: &Path) -> Result<Vec<CandidateP
                     // Implicit Pkl import alias: filename stem without `.pkl`.
                     let file_part = uri.rsplit('/').next().unwrap_or(uri);
                     let stem = file_part.strip_suffix(".pkl").unwrap_or(file_part);
-                    if !is_pkl_ident(stem) {
+                    if !is_pkl_ident(stem) || is_reserved_pkl_alias(stem) {
                         bail!(
                             "unsupported implicit Pkl import alias `{uri}` in {}; edit the registry manually",
                             path.display()
@@ -2669,6 +2732,11 @@ mod tests {
             "class EnvRegistry {}\nscopes: Mapping<String, EnvRegistry> = new {}\n",
         )
         .unwrap();
+        let local_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local class RunnerFileEnvTarget",
+        );
+        fs::write(two_dir.join("ParentLocalClass.pkl"), local_class_schema).unwrap();
         for (name, src) in [
             (
                 "child-bad-inherited-scopes.pkl",
@@ -2677,6 +2745,10 @@ mod tests {
             (
                 "child-missing-parent-classes.pkl",
                 "amends \"ParentMissingClasses.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-local-parent-class.pkl",
+                "amends \"ParentLocalClass.pkl\"\nscopes = new Mapping {}\n",
             ),
         ] {
             let reg = two_dir.join(name);
@@ -2706,6 +2778,21 @@ mod tests {
                 "import \"SecretRegistry.pkl\" as Current\n\
                  class CustomScope {}\n\
                  scopes: Mapping<String, CustomScope> = new {}\n",
+            ),
+            (
+                "alias-mapping.pkl",
+                "import \"SecretRegistry.pkl\" as Mapping\n\
+                 scopes = new {\n  [\"team\"] = new Mapping.EnvRegistry {}\n}\n",
+            ),
+            (
+                "alias-listing.pkl",
+                "import \"SecretRegistry.pkl\" as Listing\n\
+                 scopes = new {\n  [\"team\"] = new Listing.EnvRegistry {}\n}\n",
+            ),
+            (
+                "alias-string.pkl",
+                "import \"SecretRegistry.pkl\" as String\n\
+                 scopes = new {\n  [\"team\"] = new String.EnvRegistry {}\n}\n",
             ),
             (
                 "body-ambiguous.pkl",

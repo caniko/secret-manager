@@ -521,6 +521,11 @@ nix-manager-core.lib.mkManagerOutputs {
           name = "..";
           path = "/run/agenix/detritus_tokens";
         })).success;
+      credLongNameBlocked =
+        !(builtins.tryEval (secretLib.mkCredentialBinding {
+          name = lib.concatStrings (builtins.genList (_: "a") 256);
+          path = "/run/agenix/detritus_tokens";
+        })).success;
       credUnsafeUnitCharsBlocked =
         !(builtins.tryEval (secretLib.mkCredentialBinding {
           name = "bad-nl";
@@ -675,6 +680,7 @@ nix-manager-core.lib.mkManagerOutputs {
       assert nullGroupManagedDirBlocked;
       assert credStoreRootBlocked;
       assert credDotNameBlocked;
+      assert credLongNameBlocked;
       assert credUnsafeUnitCharsBlocked;
       assert credPercent.sourcePath == "/run/demo/token%0";
       assert credPercent.loadCredential == "demo:/run/demo/token%%0";
