@@ -242,6 +242,280 @@ nix-manager-core.lib.mkManagerOutputs {
       assert !(secret null ? settings);
         pkgs.runCommand "secret-manager-gpg-user-id" {} "touch $out";
 
+    # Paradigm 2 helper checks: open/passthrough mkSecret, mkSharedSecret,
+    # normalizeGeneratorDeps, mkDependentGenerator, mkRuntimeSecretFile,
+    # mkCredentialBinding, and mkTokenImportApp.
+    paradigm2HelpersCheckFor = pkgs: let
+      evalSecrets = modules:
+        (lib.evalModules {
+          modules =
+            [
+              {
+                options.age.secrets = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.raw;
+                  default = {};
+                };
+                options.assertions = lib.mkOption {
+                  type = lib.types.listOf lib.types.raw;
+                  default = [];
+                };
+                options.systemd.tmpfiles.settings = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.raw;
+                  default = {};
+                };
+                options.systemd.services = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.raw;
+                  default = {};
+                };
+              }
+            ]
+            ++ modules;
+        })
+        .config;
+
+      inlineGen = {pkgs, ...}: "${pkgs.coreutils}/bin/echo inline";
+      bearerStub = {
+        name = "bearer";
+        file = "bearer.age";
+      };
+
+      evaluated = evalSecrets [
+        (secretLib.mkSecret {
+          name = "custom-string-gen";
+          stack = "system";
+          source = "age/secrets/custom.age";
+          generator = "owned-flake-tokens";
+          dependencies = [bearerStub];
+          settings = {
+            id = "prod";
+            project = "demo";
+          };
+          intermediary = true;
+        })
+        (secretLib.mkSecret {
+          name = "inline-fn-gen";
+          stack = "system";
+          source = "age/secrets/inline.age";
+          generator = inlineGen;
+          settings = {mode = "strict";};
+        })
+        (secretLib.mkSecret {
+          name = "attrset-gen";
+          stack = "system";
+          source = "age/secrets/attrset.age";
+          generator = {
+            script = "passphrase";
+            tags = ["nightly"];
+          };
+          length = 48;
+          dependencies = {bearer = bearerStub;};
+        })
+        (secretLib.mkSharedSecret {
+          source = "age/secrets/shared-custom.age";
+          generator = "owned-shared-gen";
+          dependencies = [bearerStub];
+          settings = {scope = "fleet";};
+          intermediary = false;
+          system = {
+            name = "shared-custom";
+          };
+        }).system
+      ];
+
+      runtimeDefault = secretLib.mkRuntimeSecretFile {
+        name = "nexus-token";
+        path = "/run/nexus/token";
+        source = "age/secrets/nexus_token.age";
+        owner = "nexus";
+        group = "nexus";
+      };
+
+      runtimeSharedGroup = secretLib.mkRuntimeSecretFile {
+        name = "hub-token";
+        path = "/run/hub/token";
+        sourcePath = "/run/agenix/hub_token";
+        owner = "root";
+        group = "hub";
+        mode = "0440";
+      };
+
+      runtimeNoDir = secretLib.mkRuntimeSecretFile {
+        name = "existing-dir-token";
+        path = "/run/existing/token";
+        manageDir = false;
+      };
+
+      cred = secretLib.mkCredentialBinding {
+        name = "tokens.toml";
+        path = "/run/agenix/detritus_tokens";
+        services = ["detritus" "detritus-worker"];
+      };
+
+      # normalizeGeneratorDeps handles list, attrset, and null.
+      depA = {
+        name = "a";
+        file = "a.age";
+      };
+      depB = {
+        name = "b";
+        file = "b.age";
+      };
+      normList = secretLib.normalizeGeneratorDeps [depA depB];
+      normAttrs = secretLib.normalizeGeneratorDeps {
+        a = depA;
+        b = depB;
+      };
+      normNull = secretLib.normalizeGeneratorDeps null;
+
+      # mkDependentGenerator supports single and multi-dep generators.
+      fakeDecrypt = pkgs.writeShellScript "fake-dep-decrypt" ''
+        echo "$@" >> "$DECRYPT_LOG"
+        exec ${pkgs.coreutils}/bin/cat "$@"
+      '';
+      pairGen = secretLib.mkDependentGenerator {
+        name = "example-pair";
+        depLabel = "input";
+        depVars = ["left" "right"];
+        rotateCommand = "example rotate";
+        withTempDir = true;
+        script = {pkgs, ...}: ''
+          test -d "$tmp" || exit 1
+          ${pkgs.coreutils}/bin/printf '%s:%s\n' "$left" "$right"
+        '';
+      };
+      pairScript = pkgs.writeText "example-pair" (pairGen {
+        inherit pkgs lib;
+        deps = {
+          a = depA;
+          b = depB;
+        };
+        decrypt = "${fakeDecrypt}";
+      });
+
+      # Real rage-backed mkTokenImportApp check.
+      rageEncryptor = pkgs.writeShellScript "test-agenix-encryptor" ''
+        [ "''${1:-}" = "encrypt" ] || exit 2
+        shift
+        exec ${pkgs.rage}/bin/rage --encrypt -r "$(cat "$TEST_RECIPIENT_FILE")" "$@"
+      '';
+      tokenImportApp = secretLib.mkTokenImportApp {
+        inherit pkgs;
+        encryptor = rageEncryptor;
+      };
+    in
+      assert evaluated.age.secrets.custom-string-gen.generator
+      == {
+        script = "owned-flake-tokens";
+        dependencies = [bearerStub];
+      };
+      assert evaluated.age.secrets.custom-string-gen.settings
+      == {
+        id = "prod";
+        project = "demo";
+      };
+      assert evaluated.age.secrets.custom-string-gen.intermediary == true;
+      assert builtins.isFunction evaluated.age.secrets.inline-fn-gen.generator.script;
+      assert evaluated.age.secrets.inline-fn-gen.settings == {mode = "strict";};
+      assert evaluated.age.secrets.attrset-gen.generator
+      == {
+        script = "strong-passphrase-48";
+        tags = ["nightly"];
+        dependencies = {bearer = bearerStub;};
+      };
+      assert evaluated.age.secrets.shared-custom.generator
+      == {
+        script = "owned-shared-gen";
+        dependencies = [bearerStub];
+      };
+      assert evaluated.age.secrets.shared-custom.settings == {scope = "fleet";};
+      assert evaluated.age.secrets.shared-custom.intermediary == false;
+      assert runtimeDefault.path == "/run/nexus/token";
+      assert runtimeDefault.dir == "/run/nexus";
+      assert runtimeDefault.config.age.secrets.nexus-token.mode == "0400";
+      assert runtimeDefault.config.age.secrets.nexus-token.owner == "nexus";
+      assert runtimeDefault.config.systemd.tmpfiles.settings."10-secret-manager-nexus-token"."/run/nexus".d.mode == "0700";
+      assert runtimeDefault.config.systemd.tmpfiles.settings."10-secret-manager-nexus-token"."/run/nexus/token"."C+"
+      == {
+        argument = "/run/agenix/nexus_token";
+        mode = "0400";
+        user = "nexus";
+        group = "nexus";
+      };
+      assert !(runtimeSharedGroup.config ? age);
+      assert runtimeSharedGroup.config.systemd.tmpfiles.settings."10-secret-manager-hub-token"."/run/hub".d.mode == "0750";
+      assert runtimeSharedGroup.config.systemd.tmpfiles.settings."10-secret-manager-hub-token"."/run/hub/token"."C+".mode == "0440";
+      assert !(runtimeNoDir.config.systemd.tmpfiles.settings."10-secret-manager-existing-dir-token" ? "/run/existing");
+      assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
+      assert cred.unitPath == "%d/tokens.toml";
+      assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";
+      assert cred.serviceConfig.LoadCredential == ["tokens.toml:/run/agenix/detritus_tokens"];
+      assert cred.config.systemd.services.detritus.serviceConfig.LoadCredential == ["tokens.toml:/run/agenix/detritus_tokens"];
+      assert cred.config.systemd.services.detritus-worker.serviceConfig.LoadCredential == ["tokens.toml:/run/agenix/detritus_tokens"];
+      assert normList == [depA depB];
+      assert normAttrs == [depA depB];
+      assert normNull == [];
+      assert tokenImportApp.type == "app";
+        pkgs.runCommand "secret-manager-paradigm2-helpers" {nativeBuildInputs = [pkgs.rage];} ''
+          export DECRYPT_LOG="$PWD/decrypt.log"
+          # mkDependentGenerator multi-dep checks
+          rm -f a.age b.age
+          if ${lib.getExe pkgs.bash} ${pairScript} </dev/null 2>err; then
+            echo "mkDependentGenerator: succeeded with missing dependency" >&2
+            exit 1
+          fi
+          grep -qF 'run `example rotate` on it first' err
+          printf '%s' 'alpha' > a.age
+          : > b.age
+          if ${lib.getExe pkgs.bash} ${pairScript} </dev/null 2>err; then
+            echo "mkDependentGenerator: succeeded with empty dependency" >&2
+            exit 1
+          fi
+          printf '%s' 'beta' > b.age
+          : > "$DECRYPT_LOG"
+          combined=$(${lib.getExe pkgs.bash} ${pairScript} </dev/null)
+          [ "$combined" = "alpha:beta" ]
+          [ "$(wc -l < "$DECRYPT_LOG")" = "2" ]
+
+          # mkTokenImportApp checks with real rage encryption
+          rage-keygen -o identity.key 2>/dev/null
+          rage-keygen -y identity.key > recipient.pub
+          export TEST_RECIPIENT_FILE="$PWD/recipient.pub"
+
+          secret_val="super-secret-app-token-12345"
+          printf '%s\n' "$secret_val" | ${tokenImportApp.program} --out sub/token.age >out.log 2>err.log
+          [ -f sub/token.age ]
+          [ "$(stat -c '%a' sub/token.age)" = "600" ]
+          ! grep -qF "$secret_val" sub/token.age
+          ! grep -qF "$secret_val" out.log
+          ! grep -qF "$secret_val" err.log
+          [ "$(rage --decrypt -i identity.key sub/token.age)" = "$secret_val" ]
+
+          # Refuses overwriting without --rotate
+          if printf 'other\n' | ${tokenImportApp.program} --out sub/token.age 2>/dev/null; then
+            echo "import-token: overwrote existing ciphertext without --rotate" >&2
+            exit 1
+          fi
+          [ "$(rage --decrypt -i identity.key sub/token.age)" = "$secret_val" ]
+
+          # Replaces atomically with --rotate and --raw preserves trailing newline
+          printf 'rotated-val\n' | ${tokenImportApp.program} --out sub/token.age --rotate --raw 2>/dev/null
+          [ "$(rage --decrypt -i identity.key sub/token.age | wc -c)" = "12" ]
+
+          # Rejects empty stdin and symlinks
+          if printf "" | ${tokenImportApp.program} --out empty.age 2>/dev/null; then
+            echo "import-token: accepted empty stdin" >&2
+            exit 1
+          fi
+          [ ! -e empty.age ]
+          ln -s sub/token.age link.age
+          if printf 'nope\n' | ${tokenImportApp.program} --out link.age --rotate 2>/dev/null; then
+            echo "import-token: followed symlink" >&2
+            exit 1
+          fi
+
+          touch "$out"
+        '';
+
     runnerFileEnvCheckFor = pkgs: let
       rendered = secretLib.mkForgejoRunnerFileEnv {
         catalog = {
@@ -269,6 +543,10 @@ nix-manager-core.lib.mkManagerOutputs {
 
     generatorChecksFor = pkgs: let
       generators = secretLib.mkGenerators {rotateCommand = "example rotate";};
+      nonDeprecatedGenerators = secretLib.mkGenerators {
+        rotateCommand = "example rotate";
+        includeDeprecated = false;
+      };
       passphrasePkg = pkgs.callPackage ./passphrase-package.nix {
         passphraseSource = ../crates/secret-manager/src/passphrase.rs;
       };
@@ -294,6 +572,13 @@ nix-manager-core.lib.mkManagerOutputs {
       cifs = pkgs.writeText "cifs-credentials" (generators.cifs-credentials {
         inherit pkgs lib;
         secret.settings.username = "backup";
+      });
+      garageDefault = pkgs.writeText "garage-env" (generators.garage-env {
+        inherit pkgs lib;
+      });
+      garageWithMetrics = pkgs.writeText "garage-env-metrics" (generators.garage-env {
+        inherit pkgs lib;
+        secret.settings.includeMetricsToken = true;
       });
       bearer = {
         name = "bearer";
@@ -321,7 +606,10 @@ nix-manager-core.lib.mkManagerOutputs {
         });
     in
       assert minisignWith {inherit password;} == minisignScript;
-      assert detritusWith {inherit bearer;} {} == detritusWith [bearer] {}; {
+      assert detritusWith {inherit bearer;} {} == detritusWith [bearer] {};
+      assert !(nonDeprecatedGenerators ? detritus-tokens);
+      assert nonDeprecatedGenerators ? garage-env;
+      assert nonDeprecatedGenerators ? cifs-credentials; {
         generator-minisign = pkgs.runCommand "secret-manager-generator-minisign" {nativeBuildInputs = [pkgs.minisign];} ''
           # Run like agenix does: inside a command substitution, where `set -e`
           # is not in force, so the generator must fail on its own.
@@ -433,6 +721,38 @@ nix-manager-core.lib.mkManagerOutputs {
           done
           touch "$out"
         '';
+        generator-garage-env = pkgs.runCommand "secret-manager-generator-garage-env" {} ''
+          env_default=$(${lib.getExe pkgs.bash} ${garageDefault} </dev/null)
+          env_metrics=$(${lib.getExe pkgs.bash} ${garageWithMetrics} </dev/null)
+          ${lib.getExe pkgs.python3} - "$env_default" "$env_metrics" <<'PY'
+          import re, sys
+
+          def parse(raw, expected_keys):
+              lines = raw.splitlines()
+              assert len(lines) == len(expected_keys), f"expected {len(expected_keys)} lines, got {len(lines)}"
+              values = {}
+              for line, key in zip(lines, expected_keys):
+                  prefix = f"{key}="
+                  assert line.startswith(prefix), f"unexpected line: {line!r}"
+                  val = line.removeprefix(prefix)
+                  assert re.fullmatch(r"[0-9a-f]{64}", val), f"{key} is not 64 lowercase hex chars"
+                  values[key] = val
+              assert len(set(values.values())) == len(expected_keys), "duplicate secret values generated"
+
+          parse(sys.argv[1], ["GARAGE_RPC_SECRET", "GARAGE_ADMIN_TOKEN"])
+          parse(sys.argv[2], ["GARAGE_RPC_SECRET", "GARAGE_ADMIN_TOKEN", "GARAGE_METRICS_TOKEN"])
+          PY
+          # Failing entropy read must fail and emit nothing.
+          broken=$(mktemp)
+          sed "s|${pkgs.coreutils}/bin/head|${pkgs.coreutils}/bin/false|g" ${garageDefault} > "$broken"
+          if out_bad=$(${lib.getExe pkgs.bash} "$broken" </dev/null 2>/dev/null); then
+            echo "garage-env: succeeded when entropy source failed" >&2
+            exit 1
+          fi
+          test -z "$out_bad"
+          rm -f "$broken"
+          touch "$out"
+        '';
         generator-alphabet = pkgs.runCommand "secret-manager-generator-alphabet" {} ''
           ${lib.getExe pkgs.python3} ${./tests/passphrase-alphabet.py} \
             ${lib.getExe pkgs.bash} \
@@ -457,6 +777,7 @@ nix-manager-core.lib.mkManagerOutputs {
               --replace-fail '#!/usr/bin/env bash' '#!${pkgs.bash}/bin/bash'
             substituteInPlace crates/secret-manager/src/encryption.rs \
               crates/secret-manager/src/rbw.rs \
+              crates/secret-manager/src/token_import.rs \
               crates/secret-manager/tests/rbw_import.rs \
               crates/secret-manager/tests/github_environment_sync.rs \
               crates/secret-manager/tests/guide.rs \
@@ -489,6 +810,7 @@ nix-manager-core.lib.mkManagerOutputs {
         catalog-renderers = rendererCheckFor pkgs;
         runner-file-env-renderer = runnerFileEnvCheckFor pkgs;
         gpg-user-id = gpgUserIdCheckFor pkgs;
+        paradigm2-helpers = paradigm2HelpersCheckFor pkgs;
       }
       // generatorChecksFor pkgs
       // (binstallReleaseFor system).checks);

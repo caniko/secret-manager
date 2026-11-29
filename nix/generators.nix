@@ -1,8 +1,10 @@
-# agenix-rekey generators for the names `mkSecret` emits (`strong-passphrase*`,
-# `ssh-*-pub`, `gpg-key-pair`) plus `cifs-credentials`, `minisign-key-pair`,
-# and `detritus-tokens`. Register the result as `age.generators` on every
-# agenix module (NixOS and Home Manager) that evaluates secrets declaring
-# `generator.script = "<name>"`.
+# agenix-rekey generators for generic and Paradigm 1 (external / non-cooperating)
+# targets: `strong-passphrase*`, `ssh-*-pub`, `gpg-key-pair`, `cifs-credentials`,
+# `minisign-key-pair`, and `garage-env` (plus deprecated `detritus-tokens` while
+# `rs-detritus` migrates to `secret-manager.lib.mkDependentGenerator`).
+#
+# Register the result as `age.generators` on every agenix module (NixOS and Home
+# Manager) that evaluates secrets declaring `generator.script = "<name>"`.
 #
 # Each value is an agenix-rekey generator function. agenix-rekey calls it with
 # `{ name, secret, lib, pkgs, file, deps, decrypt, ... }` and runs the returned
@@ -14,7 +16,16 @@
 #
 # `rotateCommand` is the consumer's command for regenerating one secret; it
 # only appears in diagnostics.
-{rotateCommand ? "secret-manager rotate"}: let
+# `includeDeprecated` defaults to `true` during the Paradigm 2 migration so
+# existing pins do not break; pass `includeDeprecated = false` to omit
+# deprecated owned-project generators (`detritus-tokens`).
+{
+  lib,
+  mkDependentGenerator,
+}: {
+  rotateCommand ? "secret-manager rotate",
+  includeDeprecated ? true,
+}: let
   passphrasePkg = pkgs:
     pkgs.callPackage ./passphrase-package.nix {
       passphraseSource = ../crates/secret-manager/src/passphrase.rs;
@@ -46,9 +57,44 @@
     )
   '';
 
+  # Garage S3 (Paradigm 1 external service) environment file containing
+  # 32-byte lowercase hex `GARAGE_RPC_SECRET` and `GARAGE_ADMIN_TOKEN`, plus
+  # optional `GARAGE_METRICS_TOKEN` when `secret.settings.includeMetricsToken`
+  # is true. Fails explicitly if entropy reading or hex formatting fails.
+  mkGarageEnv = {
+    pkgs,
+    lib,
+    secret ? {},
+    ...
+  }: let
+    includeMetrics = secret.settings.includeMetricsToken or false;
+  in ''
+    (
+      hex32() {
+        val=$(LC_ALL=C ${pkgs.coreutils}/bin/head -c 32 /dev/urandom \
+          | ${pkgs.coreutils}/bin/od -An -v -tx1 \
+          | ${pkgs.coreutils}/bin/tr -d ' \n') || return 1
+        case "$val" in
+          *[!0-9a-f]*) return 1 ;;
+        esac
+        if [ "''${#val}" -ne 64 ]; then
+          return 1
+        fi
+        builtin printf '%s' "$val"
+      }
+      rpc=$(hex32) || { echo "garage-env: failed to generate GARAGE_RPC_SECRET" >&2; exit 1; }
+      admin=$(hex32) || { echo "garage-env: failed to generate GARAGE_ADMIN_TOKEN" >&2; exit 1; }
+      ${lib.optionalString includeMetrics ''
+      metrics=$(hex32) || { echo "garage-env: failed to generate GARAGE_METRICS_TOKEN" >&2; exit 1; }
+    ''}
+      builtin printf 'GARAGE_RPC_SECRET=%s\nGARAGE_ADMIN_TOKEN=%s\n${lib.optionalString includeMetrics "GARAGE_METRICS_TOKEN=%s\\n"}' \
+        "$rpc" "$admin"${lib.optionalString includeMetrics " \"$metrics\""} || exit 1
+    )
+  '';
+
   # ed25519 (or rsa-4096) private key to stdout (becomes the `.age` plaintext),
   # public key written to `<secret>.pub` adjacent to the encrypted file so it
-  # can be read by `canix` and referenced by other modules. Wrapped in a
+  # can be read by consumers and referenced by other modules. Wrapped in a
   # subshell so the cleanup `trap` is scoped to this generator when several run
   # in one `agenix generate`.
   mkSshKey = algo: {
@@ -107,101 +153,74 @@
   # MINISIGN_SECRET_KEY + MINISIGN_PASSWORD. The password only crosses a pipe.
   # `agenix generate <key path>` does not generate the dependency: rotate the
   # password first.
-  mkMinisignKeyPair = {
-    pkgs,
-    lib,
-    file,
-    deps,
-    decrypt,
-    ...
-  }: let
-    # agenix-rekey passes `deps` in the shape `dependencies` was declared in.
-    depList =
-      if builtins.isAttrs deps
-      then builtins.attrValues deps
-      else deps;
-  in
-    assert lib.assertMsg (builtins.length depList == 1)
-    "minisign-key-pair: depend on exactly one password secret"; ''
-      (
-        tmp=$(${pkgs.coreutils}/bin/mktemp -d)
-        trap '${pkgs.coreutils}/bin/rm -rf "$tmp"' EXIT
-        dep=${lib.escapeShellArg (lib.head depList).file}
-        if [ ! -s "$dep" ]; then
-          echo "minisign-key-pair: password secret $dep is missing; run \`"${lib.escapeShellArg rotateCommand}"\` on it first" >&2
-          exit 1
-        fi
-        password=$(${decrypt} "$dep") || exit 1
-        if [ -z "$password" ]; then
-          echo "minisign-key-pair: password secret $dep decrypted to nothing" >&2
-          exit 1
-        fi
-        builtin printf '%s\n%s\n' "$password" "$password" \
-          | ${pkgs.minisign}/bin/minisign -G -p "$tmp/key.pub" -s "$tmp/key" >/dev/null || exit 1
-        ${pkgs.coreutils}/bin/install -m 0644 "$tmp/key.pub" \
-          ${lib.escapeShellArg (lib.removeSuffix ".age" file + ".pub")} || exit 1
-        ${pkgs.coreutils}/bin/cat "$tmp/key" || exit 1
-      )
+  mkMinisignKeyPair = mkDependentGenerator {
+    name = "minisign-key-pair";
+    depLabel = "password";
+    depVar = "password";
+    inherit rotateCommand;
+    withTempDir = true;
+    script = {
+      pkgs,
+      lib,
+      file,
+      ...
+    }: ''
+      builtin printf '%s\n%s\n' "$password" "$password" \
+        | ${pkgs.minisign}/bin/minisign -G -p "$tmp/key.pub" -s "$tmp/key" >/dev/null || exit 1
+      ${pkgs.coreutils}/bin/install -m 0644 "$tmp/key.pub" \
+        ${lib.escapeShellArg (lib.removeSuffix ".age" file + ".pub")} || exit 1
+      ${pkgs.coreutils}/bin/cat "$tmp/key" || exit 1
     '';
-  # Detritus tokens.toml entry for the plaintext bearer secret it depends on
-  # (`generator.dependencies = [ <bearer secret> ]` or attrset, exactly one):
-  # detritusd gets only the Argon2id PHC hash, the bearer's consumer gets the
-  # bearer. `settings.id` and `settings.project` name the entry; the source
-  # prefix is `<project>/`. `settings.can_purge` opts the token into source
-  # deletion. Fails explicitly on every step for the same reason as
-  # mkMinisignKeyPair.
-  mkDetritusTokens = {
-    pkgs,
-    lib,
-    deps,
-    decrypt,
-    secret,
-    ...
-  }: let
-    depList =
-      if builtins.isAttrs deps
-      then builtins.attrValues deps
-      else deps;
-  in
-    assert lib.assertMsg (builtins.length depList == 1)
-    "detritus-tokens: depend on exactly one bearer secret"; ''
-      (
-        dep=${lib.escapeShellArg (lib.head depList).file}
-        if [ ! -s "$dep" ]; then
-          echo "detritus-tokens: bearer secret $dep is missing; run \`"${lib.escapeShellArg rotateCommand}"\` on it first" >&2
+  };
+
+  # DEPRECATED (Paradigm 2 migration shim): `rs-detritus` is an owned flake and
+  # should export its own generator using `secret-manager.lib.mkDependentGenerator`.
+  # Kept temporarily behind `includeDeprecated ? true` so existing fleet pins do
+  # not break mid-migration.
+  mkDetritusTokensInner = mkDependentGenerator {
+    name = "detritus-tokens";
+    depLabel = "bearer";
+    depVar = "bearer";
+    inherit rotateCommand;
+    script = {
+      pkgs,
+      lib,
+      secret,
+      ...
+    }: ''
+      salt=$(${pkgs.coreutils}/bin/head -c 16 /dev/urandom | ${pkgs.coreutils}/bin/base64 | ${pkgs.coreutils}/bin/tr -d '=') || exit 1
+      if [ -z "$salt" ]; then
+        echo "detritus-tokens: failed to generate salt" >&2
+        exit 1
+      fi
+      hash=$(builtin printf '%s' "$bearer" | ${pkgs.libargon2}/bin/argon2 "$salt" -id -t 2 -m 16 -p 1 -e) || exit 1
+      case "$hash" in
+        '$argon2id$'*) ;;
+        *)
+          echo "detritus-tokens: argon2 produced no PHC hash" >&2
           exit 1
-        fi
-        bearer=$(${decrypt} "$dep") || exit 1
-        if [ -z "$bearer" ]; then
-          echo "detritus-tokens: bearer secret $dep decrypted to nothing" >&2
-          exit 1
-        fi
-        salt=$(${pkgs.coreutils}/bin/head -c 16 /dev/urandom | ${pkgs.coreutils}/bin/base64 | ${pkgs.coreutils}/bin/tr -d '=') || exit 1
-        if [ -z "$salt" ]; then
-          echo "detritus-tokens: failed to generate salt" >&2
-          exit 1
-        fi
-        hash=$(builtin printf '%s' "$bearer" | ${pkgs.libargon2}/bin/argon2 "$salt" -id -t 2 -m 16 -p 1 -e) || exit 1
-        case "$hash" in
-          '$argon2id$'*) ;;
-          *)
-            echo "detritus-tokens: argon2 produced no PHC hash" >&2
-            exit 1
-            ;;
-        esac
-        builtin printf '[[token]]\nid = %s\nsecret = "%s"\nproject = %s\nsource_prefix = %s\n${lib.optionalString (secret.settings.can_purge or false) "can_purge = true\\n"}' \
-          ${lib.escapeShellArg (builtins.toJSON secret.settings.id)} "$hash" \
-          ${lib.escapeShellArg (builtins.toJSON secret.settings.project)} ${lib.escapeShellArg (builtins.toJSON "${secret.settings.project}/")} || exit 1
-      )
+          ;;
+      esac
+      builtin printf '[[token]]\nid = %s\nsecret = "%s"\nproject = %s\nsource_prefix = %s\n${lib.optionalString (secret.settings.can_purge or false) "can_purge = true\\n"}' \
+        ${lib.escapeShellArg (builtins.toJSON secret.settings.id)} "$hash" \
+        ${lib.escapeShellArg (builtins.toJSON secret.settings.project)} ${lib.escapeShellArg (builtins.toJSON "${secret.settings.project}/")} || exit 1
     '';
-in {
-  strong-passphrase = mkStrongPassphrase 32;
-  strong-passphrase-48 = mkStrongPassphrase 48;
-  strong-passphrase-64 = mkStrongPassphrase 64;
-  cifs-credentials = mkCifsCredentials;
-  ssh-ed25519-pub = mkSshKey "ed25519";
-  ssh-rsa-pub = mkSshKey "rsa";
-  gpg-key-pair = mkGpgKeyPair;
-  minisign-key-pair = mkMinisignKeyPair;
-  detritus-tokens = mkDetritusTokens;
-}
+  };
+
+  mkDetritusTokens = args:
+    lib.warn "secret-manager: built-in `detritus-tokens` generator is deprecated and will be removed once rs-detritus exports its own generator via secret-manager.lib.mkDependentGenerator; pass `includeDeprecated = false` to mkGenerators to opt out early." (mkDetritusTokensInner args);
+in
+  {
+    strong-passphrase = mkStrongPassphrase 32;
+    strong-passphrase-48 = mkStrongPassphrase 48;
+    strong-passphrase-64 = mkStrongPassphrase 64;
+    cifs-credentials = mkCifsCredentials;
+    garage-env = mkGarageEnv;
+    ssh-ed25519-pub = mkSshKey "ed25519";
+    ssh-rsa-pub = mkSshKey "rsa";
+    gpg-key-pair = mkGpgKeyPair;
+    minisign-key-pair = mkMinisignKeyPair;
+  }
+  // lib.optionalAttrs includeDeprecated {
+    detritus-tokens = mkDetritusTokens;
+  }
