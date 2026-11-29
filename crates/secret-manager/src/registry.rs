@@ -506,8 +506,8 @@ fn update_and_validate_pkl_registry(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let scopes_span = find_top_level_scopes_span(current, path)?;
     let prefixes = candidate_class_prefixes(current, path)?;
+    let scopes_span = find_top_level_scopes_span(current, path)?;
     if prefixes.is_empty() {
         bail!(
             "cannot determine SecretRegistry schema alias or `amends` header in {}; edit the registry manually",
@@ -737,26 +737,43 @@ fn splice_scopes_amendment(
     out
 }
 
-/// Strip Pkl `//` line comments and `/* ... */` block comments outside string
-/// literals (including raw `#+"..."#+` and triple-quoted strings) and backtick
-/// identifiers, replacing each comment with a space to keep adjacent tokens
-/// separated while preserving URI string literals such as `"package://..."`.
-fn strip_pkl_comments(src: &str) -> String {
+/// Advance past a Pkl nested block comment starting at `/*`, returning the byte
+/// offset immediately after its matching `*/` or `None` if unterminated.
+fn skip_pkl_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 2;
+    let mut nesting: usize = 1;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            nesting += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            nesting -= 1;
+            i += 2;
+            if nesting == 0 {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Strip Pkl `//` line comments and nested `/* ... */` block comments under the
+/// strict-refusal grammar: only plain single-line interpolation-free `"..."`
+/// string literals are allowed; backtick identifiers, raw strings (`#+"..."#+`),
+/// triple-quoted strings (`"""..."""`), string interpolations (`\(`), and
+/// unterminated strings or block comments are refused before rewriting.
+fn strip_pkl_comments_strict(src: &str, path: &Path) -> Result<String> {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
+    if bytes.starts_with(b"#!") {
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
     while i < bytes.len() {
-        if let Some(end) = skip_pkl_string_end(bytes, i) {
-            out.push_str(&src[i..end]);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let end = skip_pkl_backtick(bytes, i);
-            out.push_str(&src[i..end]);
-            i = end;
-            continue;
-        }
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -766,19 +783,82 @@ fn strip_pkl_comments(src: &str) -> String {
             continue;
         }
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+            let Some(end) = skip_pkl_block_comment(bytes, i) else {
+                bail!(
+                    "unterminated Pkl block comment in {}; edit the registry manually",
+                    path.display()
+                );
+            };
+            i = end;
             out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'`' {
+            bail!(
+                "unsupported backtick-quoted Pkl identifier in {}; edit the registry manually",
+                path.display()
+            );
+        }
+        if bytes[i] == b'#' {
+            bail!(
+                "unsupported raw-string Pkl syntax in {}; edit the registry manually",
+                path.display()
+            );
+        }
+        if bytes[i] == b'"' {
+            if bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+                bail!(
+                    "unsupported triple-quoted Pkl string in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+            out.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '\n' || ch == '\r' {
+                    bail!(
+                        "unterminated Pkl string literal in {}; edit the registry manually",
+                        path.display()
+                    );
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' {
+                    if i >= bytes.len() {
+                        bail!(
+                            "unterminated Pkl string escape in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    let esc = src[i..].chars().next().unwrap();
+                    if esc == '(' {
+                        bail!(
+                            "unsupported Pkl string interpolation in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    out.push(esc);
+                    i += esc.len_utf8();
+                } else if ch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                bail!(
+                    "unterminated Pkl string literal in {}; edit the registry manually",
+                    path.display()
+                );
+            }
             continue;
         }
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -791,8 +871,10 @@ enum ScopesRhsKind {
 /// Classify the RHS header between `=` and the opening `{` of a top-level
 /// `scopes` assignment (`new`, `new Mapping`, `new Mapping<...>`,
 /// `(super.scopes)`), rejecting conditionals or arbitrary expressions.
-fn classify_scopes_rhs_header(header: &str) -> ScopesRhsKind {
-    let cleaned = strip_pkl_comments(header);
+fn classify_scopes_rhs_header(header: &str, path: &Path) -> ScopesRhsKind {
+    let Ok(cleaned) = strip_pkl_comments_strict(header, path) else {
+        return ScopesRhsKind::Unsupported;
+    };
     let trimmed = cleaned.trim();
     if trimmed == "new" {
         return ScopesRhsKind::BareNew;
@@ -835,24 +917,21 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
             }
             continue;
         }
-        // Skip block comments.
+        // Skip nested block comments.
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        // Skip string literals (single-line, triple-quoted, and raw `#+"..."#+`)
-        // and backtick-quoted identifiers.
-        if let Some(end) = skip_pkl_string_end(bytes, i) {
+            let Some(end) = skip_pkl_block_comment(bytes, i) else {
+                bail!(
+                    "unterminated Pkl block comment in {}; edit the registry manually",
+                    path.display()
+                );
+            };
             i = end;
-            line_start = false;
             continue;
         }
-        if bytes[i] == b'`' {
-            i = skip_pkl_backtick(bytes, i);
+        // Skip plain string literals (strict preflight already rejected raw,
+        // triple-quoted, and interpolated strings).
+        if bytes[i] == b'"' {
+            i = skip_plain_pkl_string(bytes, i);
             line_start = false;
             continue;
         }
@@ -921,7 +1000,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 if in_scopes && first_open_brace.is_none() {
                     if let Some(eq) = equals_pos {
                         let header = &src[eq + 1..i];
-                        match classify_scopes_rhs_header(header) {
+                        match classify_scopes_rhs_header(header, path) {
                             ScopesRhsKind::BareNew => needs_mapping_type = true,
                             ScopesRhsKind::TypedOrSuper => needs_mapping_type = false,
                             ScopesRhsKind::Unsupported => bail!(
@@ -970,88 +1049,19 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     })
 }
 
-fn skip_pkl_backtick(bytes: &[u8], start: usize) -> usize {
+/// Advance past a plain single-line `"..."` Pkl string literal starting at `"`.
+fn skip_plain_pkl_string(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
-        if bytes[i] == b'`' {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
             return i + 1;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     bytes.len()
-}
-
-fn skip_pkl_interp_parens(bytes: &[u8], open_paren: usize) -> usize {
-    let mut i = open_paren + 1;
-    let mut depth: usize = 1;
-    while i < bytes.len() && depth > 0 {
-        if let Some(end) = skip_pkl_string_end(bytes, i) {
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            i = skip_pkl_backtick(bytes, i);
-            continue;
-        }
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    i
-}
-
-/// If `bytes[start..]` begins a Pkl string literal (`"..."`, `"""..."""`,
-/// `#+"..."#+`, or `#+"""..."""#+`), return the byte offset immediately after
-/// its closing delimiter (accounting for nested `\(...)` / `\#...(...)`
-/// string interpolations).
-fn skip_pkl_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut hashes = 0usize;
-    while start + hashes < bytes.len() && bytes[start + hashes] == b'#' {
-        hashes += 1;
-    }
-    let quote_pos = start + hashes;
-    if quote_pos >= bytes.len() || bytes[quote_pos] != b'"' {
-        return None;
-    }
-    let triple =
-        quote_pos + 2 < bytes.len() && bytes[quote_pos + 1] == b'"' && bytes[quote_pos + 2] == b'"';
-    let mut i = quote_pos + if triple { 3 } else { 1 };
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let after_hashes = i + 1 + hashes;
-            let hashes_match = (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#'));
-            if hashes_match && bytes.get(after_hashes) == Some(&b'(') {
-                i = skip_pkl_interp_parens(bytes, after_hashes);
-                continue;
-            }
-            if hashes_match && after_hashes < bytes.len() {
-                i = after_hashes + 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if triple {
-            if i + 2 + hashes < bytes.len()
-                && bytes[i] == b'"'
-                && bytes[i + 1] == b'"'
-                && bytes[i + 2] == b'"'
-                && (0..hashes).all(|k| bytes[i + 3 + k] == b'#')
-            {
-                return Some(i + 3 + hashes);
-            }
-        } else if bytes[i] == b'"'
-            && i + hashes < bytes.len()
-            && (0..hashes).all(|k| bytes[i + 1 + k] == b'#')
-        {
-            return Some(i + 1 + hashes);
-        }
-        i += 1;
-    }
-    Some(bytes.len())
 }
 
 fn is_pkl_ident(s: &str) -> bool {
@@ -1071,8 +1081,9 @@ struct CandidatePrefix {
     uri: String,
 }
 
-/// Parse a plain single-line `"..."` Pkl URI literal (no raw `#+"..."#+`, no
-/// triple quotes `"""..."""`, no backslash escapes, no embedded newlines).
+/// Parse a plain single-line `"..."` Pkl URI literal (no backslash escapes or
+/// embedded newlines; raw, triple-quoted, and interpolated strings were already
+/// rejected by `strip_pkl_comments_strict`).
 fn parse_plain_pkl_uri<'a>(
     stripped: &'a str,
     start: usize,
@@ -1083,12 +1094,6 @@ fn parse_plain_pkl_uri<'a>(
     if bytes.get(start) != Some(&b'"') {
         bail!(
             "unsupported Pkl `{keyword}` syntax in {}; edit the registry manually",
-            path.display()
-        );
-    }
-    if bytes.get(start + 1) == Some(&b'"') && bytes.get(start + 2) == Some(&b'"') {
-        bail!(
-            "unsupported triple-quoted Pkl `{keyword}` syntax in {}; edit the registry manually",
             path.display()
         );
     }
@@ -1112,89 +1117,23 @@ fn parse_plain_pkl_uri<'a>(
     )
 }
 
-fn scan_pkl_string_interpolations(
-    stripped: &str,
-    start: usize,
-    path: &Path,
-    depth: usize,
-    prefixes: &mut Vec<CandidatePrefix>,
-    inheritance: &mut Option<String>,
-) -> Result<Option<usize>> {
+/// Collect candidate Pkl class prefixes under a strict-refusal grammar:
+/// only exact plain `import "..." [as <Ident>]` and `amends|extends "..."`
+/// forms are accepted; any other Pkl syntax (raw strings `#"..."#`,
+/// triple-quoted strings, backtick identifiers, string interpolations `\(...)`,
+/// `import*`, nested/expression `import(...)`, duplicate aliases) is rejected
+/// before writing.
+fn candidate_class_prefixes(current: &str, path: &Path) -> Result<Vec<CandidatePrefix>> {
+    let stripped = strip_pkl_comments_strict(current, path)?;
     let bytes = stripped.as_bytes();
-    let mut hashes = 0usize;
-    while start + hashes < bytes.len() && bytes[start + hashes] == b'#' {
-        hashes += 1;
-    }
-    let quote_pos = start + hashes;
-    if quote_pos >= bytes.len() || bytes[quote_pos] != b'"' {
-        return Ok(None);
-    }
-    let triple =
-        quote_pos + 2 < bytes.len() && bytes[quote_pos + 1] == b'"' && bytes[quote_pos + 2] == b'"';
-    let mut i = quote_pos + if triple { 3 } else { 1 };
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let after_hashes = i + 1 + hashes;
-            let hashes_match = (0..hashes).all(|k| bytes.get(i + 1 + k) == Some(&b'#'));
-            if hashes_match && bytes.get(after_hashes) == Some(&b'(') {
-                let end = skip_pkl_interp_parens(bytes, after_hashes);
-                let inner_end = end.saturating_sub(1).max(after_hashes + 1);
-                scan_pkl_imports_and_inheritance(
-                    &stripped[after_hashes + 1..inner_end],
-                    path,
-                    depth + 1,
-                    prefixes,
-                    inheritance,
-                )?;
-                i = end;
-                continue;
-            }
-            if hashes_match && after_hashes < bytes.len() {
-                i = after_hashes + 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if triple {
-            if i + 2 + hashes < bytes.len()
-                && bytes[i] == b'"'
-                && bytes[i + 1] == b'"'
-                && bytes[i + 2] == b'"'
-                && (0..hashes).all(|k| bytes[i + 3 + k] == b'#')
-            {
-                return Ok(Some(i + 3 + hashes));
-            }
-        } else if bytes[i] == b'"'
-            && i + hashes < bytes.len()
-            && (0..hashes).all(|k| bytes[i + 1 + k] == b'#')
-        {
-            return Ok(Some(i + 1 + hashes));
-        }
-        i += 1;
-    }
-    Ok(Some(bytes.len()))
-}
-
-fn scan_pkl_imports_and_inheritance(
-    stripped: &str,
-    path: &Path,
-    initial_depth: usize,
-    prefixes: &mut Vec<CandidatePrefix>,
-    inheritance: &mut Option<String>,
-) -> Result<()> {
-    let bytes = stripped.as_bytes();
+    let mut prefixes: Vec<CandidatePrefix> = Vec::new();
+    let mut inheritance: Option<String> = None;
     let mut i = 0;
-    let mut depth = initial_depth;
+    let mut depth: usize = 0;
+
     while i < bytes.len() {
-        if let Some(end) =
-            scan_pkl_string_interpolations(stripped, i, path, depth, prefixes, inheritance)?
-        {
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            i = skip_pkl_backtick(bytes, i);
+        if bytes[i] == b'"' {
+            i = skip_plain_pkl_string(bytes, i);
             continue;
         }
         if bytes[i] == b'{' {
@@ -1208,8 +1147,7 @@ fn scan_pkl_imports_and_inheritance(
             continue;
         }
 
-        let at_word_start =
-            i == 0 || is_ident_boundary_byte(bytes.get(i - 1)) && bytes[i - 1] != b'`';
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
         let rest = &stripped[i..];
         let matched = if at_word_start
             && rest.starts_with("import")
@@ -1247,7 +1185,7 @@ fn scan_pkl_imports_and_inheritance(
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            let (uri, next_j) = parse_plain_pkl_uri(stripped, j, kw, path)?;
+            let (uri, next_j) = parse_plain_pkl_uri(&stripped, j, kw, path)?;
             j = next_j;
 
             if kw == "import" {
@@ -1267,10 +1205,7 @@ fn scan_pkl_imports_and_inheritance(
                         j += 1;
                     }
                     let alias = &stripped[alias_start..j];
-                    if !is_pkl_ident(alias)
-                        || !is_ident_boundary_byte(bytes.get(j))
-                        || bytes.get(j) == Some(&b'`')
-                    {
+                    if !is_pkl_ident(alias) || !is_ident_boundary_byte(bytes.get(j)) {
                         bail!(
                             "unsupported Pkl `import ... as` alias syntax in {}; edit the registry manually",
                             path.display()
@@ -1306,7 +1241,7 @@ fn scan_pkl_imports_and_inheritance(
                         path.display()
                     );
                 }
-                *inheritance = Some(uri.to_string());
+                inheritance = Some(uri.to_string());
             }
             i = j;
             continue;
@@ -1315,19 +1250,7 @@ fn scan_pkl_imports_and_inheritance(
         let ch = stripped[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
-    Ok(())
-}
 
-/// Collect candidate Pkl class prefixes under a strict-refusal grammar:
-/// only exact plain `import "..." [as <Ident>]` and `amends|extends "..."`
-/// forms are accepted; any other Pkl import/amend/extends syntax (raw strings
-/// `#"..."#`, triple-quoted strings, backtick identifiers, `import*`,
-/// expression `import(...)`, duplicate aliases) is rejected before writing.
-fn candidate_class_prefixes(current: &str, path: &Path) -> Result<Vec<CandidatePrefix>> {
-    let stripped = strip_pkl_comments(current);
-    let mut prefixes = Vec::new();
-    let mut inheritance = None;
-    scan_pkl_imports_and_inheritance(&stripped, path, 0, &mut prefixes, &mut inheritance)?;
     if let Some(uri) = inheritance {
         prefixes.push(CandidatePrefix {
             prefix: String::new(),
@@ -2198,6 +2121,18 @@ mod tests {
                 "import \"SecretRegistry.pkl\" as Registry\n\
                  import* \"Other*.pkl\" as Others\n\n\
                  scopes: Mapping<String, Registry.EnvRegistry> = new {}\n",
+            ),
+            (
+                "adjacent-backtick.pkl",
+                "module `data`import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "interp-comment.pkl",
+                r#"amends "SecretRegistry.pkl"
+local note = "\(/* ) */ import("SecretRegistry.pkl").toString())"
+"#,
             ),
         ] {
             let reg = two_dir.join(name);
