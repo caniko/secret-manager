@@ -4,7 +4,6 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
@@ -411,15 +410,8 @@ impl Drop for RegistryLock {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
+/// Derive one deterministic sibling lock path directly from the canonical
+/// registry path, independent of Git discovery or environment variables.
 fn registry_lock_path(registry_path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(registry_path)
         .with_context(|| format!("resolving registry path {}", registry_path.display()))?;
@@ -427,26 +419,11 @@ fn registry_lock_path(registry_path: &Path) -> Result<PathBuf> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let digest = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
-    if let Ok(output) = Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["rev-parse", "--absolute-git-dir"])
-        .output()
-        && output.status.success()
-    {
-        let git_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        if git_dir.is_dir() {
-            return Ok(git_dir.join(format!("secret-manager-registry-{digest:016x}.lock")));
-        }
-    }
     let name = canonical
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("registry");
-    Ok(parent.join(format!(
-        ".secret-manager-registry.{name}.{digest:016x}.lock"
-    )))
+    Ok(parent.join(format!(".secret-manager-registry.{name}.lock")))
 }
 
 /// Acquire a blocking exclusive `flock` on a persistent per-registry lock file
@@ -567,12 +544,45 @@ fn splice_scopes_amendment(current: &str, scope_body: &str, path: &Path) -> Resu
     Ok(out)
 }
 
+/// Strip Pkl `//` line comments and `/* ... */` block comments from an
+/// expression header, replacing each comment with a space to keep adjacent
+/// tokens separated.
+fn strip_pkl_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Verify the RHS header between `=` and the opening `{` of a top-level
 /// `scopes` assignment is one of the supported direct object forms (`new`,
 /// `new Mapping`, `new Mapping<...>`, `(scopes)`) and not a conditional or
 /// arbitrary expression whose first `{` might belong to an inactive branch.
 fn is_supported_scopes_rhs_header(header: &str) -> bool {
-    let trimmed = header.trim();
+    let cleaned = strip_pkl_comments(header);
+    let trimmed = cleaned.trim();
     if trimmed == "(scopes)" || trimmed == "new" {
         return true;
     }
@@ -1347,6 +1357,12 @@ mod tests {
                 "amend-block.pkl",
                 format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
                 "scopes {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "commented-rhs.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes = /* note */ new {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
                 Some("team".to_string()),
             ),
             (

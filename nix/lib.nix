@@ -563,7 +563,44 @@
     };
 
     copyUnit = "secret-manager-runtime-file-${name}";
+    copyScript = ''
+      set -eu
+      umask 077
+      dir=${lib.escapeShellArg dirStr}
+      dst=${lib.escapeShellArg pathStr}
+      src=${lib.escapeShellArg effectiveSourcePath}
+      ${lib.optionalString manageDir ''
+        ${pkgs.coreutils}/bin/install -d -m ${lib.escapeShellArg effectiveDirMode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$dir"
+      ''}
+      if [ -L "$dst" ]; then
+        echo "mkRuntimeSecretFile(${name}): refusing to replace symlink $dst" >&2
+        exit 1
+      fi
+      if [ -d "$dst" ]; then
+        echo "mkRuntimeSecretFile(${name}): refusing to replace directory $dst" >&2
+        exit 1
+      fi
+      tmp=$(${pkgs.coreutils}/bin/mktemp "$dir/.${name}.XXXXXX")
+      trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
+      ${pkgs.coreutils}/bin/install -m ${lib.escapeShellArg mode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$src" "$tmp"
+      ${pkgs.coreutils}/bin/mv -fT -- "$tmp" "$dst"
+      trap - EXIT
+    '';
     copyServiceConfig = lib.optionalAttrs (source == null) {
+      # Refresh immediately after agenix activation swaps `/run/agenix` to a new
+      # generation (which `PathChanged` on a child path under the symlink can miss).
+      system.activationScripts.${copyUnit} = {
+        deps = ["agenix"];
+        text = ''
+          if [ -e ${lib.escapeShellArg effectiveSourcePath} ] && ${
+            if manageDir
+            then "true"
+            else "[ -d ${lib.escapeShellArg dirStr} ]"
+          }; then
+          ${copyScript}
+          fi
+        '';
+      };
       systemd.paths.${copyUnit} = {
         description = "Watch ${effectiveSourcePath} for ${name} secret rotations";
         wantedBy = ["multi-user.target"];
@@ -583,26 +620,7 @@
               Type = "oneshot";
               RemainAfterExit = false;
             };
-            script = ''
-              set -eu
-              umask 077
-              dir=${lib.escapeShellArg dirStr}
-              dst=${lib.escapeShellArg pathStr}
-              src=${lib.escapeShellArg effectiveSourcePath}
-              if [ -L "$dst" ]; then
-                echo "mkRuntimeSecretFile(${name}): refusing to replace symlink $dst" >&2
-                exit 1
-              fi
-              if [ -d "$dst" ]; then
-                echo "mkRuntimeSecretFile(${name}): refusing to replace directory $dst" >&2
-                exit 1
-              fi
-              tmp=$(${pkgs.coreutils}/bin/mktemp "$dir/.${name}.XXXXXX")
-              trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
-              ${pkgs.coreutils}/bin/install -m ${lib.escapeShellArg mode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$src" "$tmp"
-              ${pkgs.coreutils}/bin/mv -fT -- "$tmp" "$dst"
-              trap - EXIT
-            '';
+            script = copyScript;
           };
         }
         // lib.genAttrs services (_: {

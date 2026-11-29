@@ -468,6 +468,7 @@ nix-manager-core.lib.mkManagerOutputs {
       assert !(runtimeDefault.config ? systemd);
       assert runtimeManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/nexus".d.mode == "0750";
       assert !(runtimeExternalCopy.config ? age);
+      assert runtimeExternalCopy.config.system.activationScripts."secret-manager-runtime-file-hub-token".deps == ["agenix"];
       assert runtimeExternalCopy.config.systemd.services."secret-manager-runtime-file-hub-token".serviceConfig.RemainAfterExit == false;
       assert runtimeExternalCopy.config.systemd.paths."secret-manager-runtime-file-hub-token".pathConfig.PathChanged == "/run/agenix/hub_token";
       assert runtimeExternalCopy.config.systemd.services.hub.requires == ["secret-manager-runtime-file-hub-token.service"];
