@@ -353,8 +353,8 @@ nix-manager-core.lib.mkManagerOutputs {
       };
 
       runtimeRootOnlyManagedDir = secretLib.mkRuntimeSecretFile {
-        name = "root-managed";
-        path = "/run/secret-manager/root-only/token";
+        name = "root";
+        path = "/run/secret-manager/root/token";
         source = "age/secrets/root_token.age";
         manageDir = true;
       };
@@ -484,6 +484,20 @@ nix-manager-core.lib.mkManagerOutputs {
           source = "age/secrets/bad.age";
           manageDir = true;
         })).success;
+      tmpfilesSpecialCharDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-specifier";
+          path = "/run/secret-manager/%t/token";
+          source = "age/secrets/bad.age";
+          manageDir = true;
+        })).success;
+      tmpfilesGlobDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-glob";
+          path = "/run/secret-manager/*/token";
+          source = "age/secrets/bad.age";
+          manageDir = true;
+        })).success;
     in
       assert evaluated.age.secrets.custom-string-gen.generator
       == {
@@ -531,9 +545,15 @@ nix-manager-core.lib.mkManagerOutputs {
         group = "app";
       };
       assert runtimeNonRootOwnerManagedDir.config.age.secrets.app-managed.owner == "app";
-      assert runtimeRootOnlyManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-root-managed"."/run/secret-manager/root-only".d
+      assert runtimeRootOnlyManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-root"."/run/secret-manager/root".d
       == {
         mode = "0700";
+        user = "root";
+        group = "root";
+      };
+      assert runtimeRootOnlyManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-root"."/run/secret-manager".d.content
+      == {
+        mode = "0711";
         user = "root";
         group = "root";
       };
@@ -544,6 +564,8 @@ nix-manager-core.lib.mkManagerOutputs {
       assert untraversableOwnerBlocked;
       assert nonRuntimeManagedDirBlocked;
       assert sharedRuntimeManagedDirBlocked;
+      assert tmpfilesSpecialCharDirBlocked;
+      assert tmpfilesGlobDirBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

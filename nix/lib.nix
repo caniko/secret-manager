@@ -479,11 +479,12 @@
     && !(builtins.any (seg: seg == "." || seg == "..") (lib.splitString "/" p));
 
   # `manageDir = true` only manages direct service subdirectories inside the
-  # helper-owned `/run/secret-manager/` namespace so shared runtime directories
-  # such as `/run/dbus` or `/run/systemd` can never be re-permissioned.
+  # helper-owned `/run/secret-manager/` namespace, restricted to plain literal
+  # directory names that `systemd-tmpfiles` never interprets as specifiers or
+  # globs.
   isOwnedRuntimeDir = dir:
     lib.hasPrefix "/run/secret-manager/" dir
-    && !(lib.hasInfix "/" (lib.removePrefix "/run/secret-manager/" dir));
+    && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" (lib.removePrefix "/run/secret-manager/" dir) != null;
 
   # Generic private runtime secret-file helper for Paradigm 2 owned flakes.
   #
@@ -545,18 +546,22 @@
     generatorConfig = normalizedGenerator.config;
 
     dirTmpfilesConfig = lib.optionalAttrs manageDir {
-      systemd.tmpfiles.settings = {
-        "10-secret-manager-root"."/run/secret-manager".d = lib.mkDefault {
-          mode = "0711";
-          user = "root";
-          group = "root";
+      systemd.tmpfiles.settings =
+        lib.recursiveUpdate
+        {
+          "10-secret-manager-root"."/run/secret-manager".d = lib.mkDefault {
+            mode = "0711";
+            user = "root";
+            group = "root";
+          };
+        }
+        {
+          ${tmpfilesName}.${dirStr}.d = {
+            mode = effectiveDirMode;
+            user = "root";
+            group = dirGroup;
+          };
         };
-        ${tmpfilesName}.${dirStr}.d = {
-          mode = effectiveDirMode;
-          user = "root";
-          group = dirGroup;
-        };
-      };
     };
 
     ageConfig = {
@@ -582,7 +587,7 @@
     assert lib.assertMsg (!(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
     assert lib.assertMsg (!manageDir || isOwnedRuntimeDir dirStr)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a direct subdirectory under `/run/secret-manager/` (refusing `${dirStr}`)";
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a plain subdirectory name under `/run/secret-manager/` matching `[A-Za-z0-9][A-Za-z0-9._-]*` (refusing `${dirStr}`)";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validDirMode effectiveDirMode)

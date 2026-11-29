@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
@@ -263,23 +263,12 @@ impl RunnerEnvAddArgs {
         let scope_exists = registry.scopes.contains_key(&scope);
         let current = fs::read_to_string(&target_path)
             .with_context(|| format!("reading {}", target_path.display()))?;
-        let class_prefix = schema_class_prefix(&current);
-        let entry_body = render_runner_env_scope_body(
-            &scope,
-            scope_exists,
-            class_prefix,
-            &self.id,
-            &self.secret,
-            &self.env,
-            &instances,
-        );
         update_and_validate_pkl_registry(
             &target_path,
             &current,
-            &entry_body,
             &scope,
-            &self.id,
-            &self.env,
+            scope_exists,
+            &self,
             &instances,
         )?;
         eprintln!(
@@ -463,54 +452,85 @@ fn acquire_registry_lock(registry_path: &Path) -> Result<RegistryLock> {
 fn update_and_validate_pkl_registry(
     path: &Path,
     current: &str,
-    scope_body: &str,
     scope: &str,
-    id: &str,
-    env: &str,
+    scope_exists: bool,
+    args: &RunnerEnvAddArgs,
     instances: &[String],
 ) -> Result<()> {
     let existing_perms = fs::metadata(path)
         .with_context(|| format!("inspecting permissions of {}", path.display()))?
         .permissions();
-    let candidate = splice_scopes_amendment(current, scope_body, path)?;
-
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::Builder::new()
-        .prefix(".secret-manager-registry-")
-        .suffix(".pkl")
-        .tempfile_in(parent)
-        .with_context(|| format!("creating candidate registry in {}", parent.display()))?;
-    temp.write_all(candidate.as_bytes())
-        .with_context(|| format!("writing candidate registry for {}", path.display()))?;
-    temp.as_file()
-        .set_permissions(existing_perms)
-        .with_context(|| format!("preserving permissions on {}", path.display()))?;
-    temp.as_file().sync_all()?;
 
-    let updated = load_registry(temp.path())
-        .with_context(|| format!("validating updated registry for {}", path.display()))?;
-    let recorded = updated
-        .scopes
-        .get(scope)
-        .and_then(|s| s.encrypted.get(id))
-        .is_some_and(|entry| {
-            entry
-                .runner_file_env
-                .iter()
-                .any(|t| t.env == env && t.instances == instances)
-        });
-    ensure!(
-        recorded,
-        "updated registry {} evaluated without recording `{id}` in scope `{scope}`; refusing to modify file",
-        path.display()
-    );
+    let prefixes: &[&str] = if has_s_alias(current) {
+        &["S.", ""]
+    } else {
+        &[""]
+    };
+    let mut last_err = None;
+    for prefix in prefixes {
+        let scope_body = render_runner_env_scope_body(
+            scope,
+            scope_exists,
+            prefix,
+            &args.id,
+            &args.secret,
+            &args.env,
+            instances,
+        );
+        let candidate = splice_scopes_amendment(current, &scope_body, path)?;
 
-    temp.persist(path)
-        .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
-    Ok(())
+        let mut temp = tempfile::Builder::new()
+            .prefix(".secret-manager-registry-")
+            .suffix(".pkl")
+            .tempfile_in(parent)
+            .with_context(|| format!("creating candidate registry in {}", parent.display()))?;
+        temp.write_all(candidate.as_bytes())
+            .with_context(|| format!("writing candidate registry for {}", path.display()))?;
+        temp.as_file()
+            .set_permissions(existing_perms.clone())
+            .with_context(|| format!("preserving permissions on {}", path.display()))?;
+        temp.as_file().sync_all()?;
+
+        let updated = match load_registry(temp.path())
+            .with_context(|| format!("validating updated registry for {}", path.display()))
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let recorded = updated
+            .scopes
+            .get(scope)
+            .and_then(|s| s.encrypted.get(&args.id))
+            .is_some_and(|entry| {
+                entry
+                    .runner_file_env
+                    .iter()
+                    .any(|t| t.env == args.env && t.instances == instances)
+            });
+        if !recorded {
+            last_err = Some(anyhow::anyhow!(
+                "updated registry {} evaluated without recording `{}` in scope `{scope}`; refusing to modify file",
+                path.display(),
+                args.id
+            ));
+            continue;
+        }
+
+        temp.persist(path)
+            .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
+        return Ok(());
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("failed to validate updated registry {}", path.display())
+    }))
 }
 
 struct ScopesSpan {
@@ -773,35 +793,18 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     })
 }
 
-/// Choose `S.` only when the registry explicitly imports `SecretRegistry.pkl`
-/// under the legacy `S` alias; otherwise use bare inherited class names so
-/// schema-amending registries that import unrelated modules as `S` evaluate
-/// cleanly.
-fn schema_class_prefix(current: &str) -> &'static str {
+/// Return true when the registry imports some module under the legacy `S`
+/// alias, signalling that `S.`-qualified rendering should be tried first before
+/// falling back to bare inherited schema class names via Pkl validation.
+fn has_s_alias(current: &str) -> bool {
     let stripped = strip_pkl_comments(current);
-    let imports_schema_as_s = stripped.lines().any(|line| {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed
-            .strip_prefix("import*")
-            .or_else(|| trimmed.strip_prefix("import"))
-        else {
-            return false;
-        };
-        if !rest.starts_with(char::is_whitespace) {
-            return false;
-        }
-        let rest = rest.trim_start();
-        let Some(after_open) = rest.strip_prefix('"') else {
-            return false;
-        };
-        let Some((path, tail)) = after_open.split_once('"') else {
-            return false;
-        };
-        let tail_tokens: Vec<&str> = tail.split_whitespace().collect();
-        tail_tokens.as_slice() == ["as", "S"]
-            && (path == "SecretRegistry.pkl" || path.ends_with("/SecretRegistry.pkl"))
-    });
-    if imports_schema_as_s { "S." } else { "" }
+    stripped.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens
+            .first()
+            .is_some_and(|t| *t == "import" || *t == "import*")
+            && tokens.windows(2).any(|w| w == ["as", "S"])
+    })
 }
 
 fn render_runner_env_scope_body(
@@ -1476,13 +1479,13 @@ mod tests {
             .canonicalize()
             .unwrap();
         let schema_str = schema.to_str().unwrap();
-        let labels = dir.path().join("labels.pkl");
-        fs::write(&labels, "team = \"team\"\n").unwrap();
+        let unrelated = dir.path().join("SecretRegistry.pkl");
+        fs::write(&unrelated, "team = \"team\"\n").unwrap();
         let real = dir.path().join("registry.pkl");
         fs::write(
             &real,
             format!(
-                "amends \"{schema_str}\"\nimport \"labels.pkl\" as S\nscopes = new {{ [S.team] = new EnvRegistry {{}} }}\n"
+                "amends \"{schema_str}\"\nimport \"SecretRegistry.pkl\" as S\nscopes = new {{ [S.team] = new EnvRegistry {{}} }}\n"
             ),
         )
         .unwrap();
