@@ -489,26 +489,20 @@
     lib.hasPrefix "/run/secret-manager/" dir
     && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" (lib.removePrefix "/run/secret-manager/" dir) != null;
 
-  # Normalize an absolute path lexically (collapsing `//`, `.`, `..`) and fold
-  # the standard NixOS `/var/run` -> `/run` symlink alias so path comparisons
-  # catch both spellings on either side.
+  # Normalize a `..`-free absolute path by collapsing `//` and `.` segments and
+  # folding the standard NixOS `/var/run` -> `/run` symlink alias. Returns
+  # `null` for non-absolute paths or any path containing a `..` segment so
+  # callers fail closed instead of emulating kernel `..`-across-symlink
+  # traversal.
   normalizeRuntimeAbsPath = p: let
     raw = toString p;
-    segs = builtins.filter (s: s != "" && s != ".") (lib.splitString "/" raw);
-    resolved =
-      builtins.foldl' (
-        acc: seg:
-          if seg == ".."
-          then
-            if acc == []
-            then []
-            else lib.init acc
-          else acc ++ [seg]
-      ) []
-      segs;
-    collapsed = "/" + builtins.concatStringsSep "/" resolved;
+    rawSegs = lib.splitString "/" raw;
+    segs = builtins.filter (s: s != "" && s != ".") rawSegs;
+    collapsed = "/" + builtins.concatStringsSep "/" segs;
   in
-    if collapsed == "/var/run"
+    if !(lib.hasPrefix "/" raw) || builtins.elem ".." rawSegs
+    then null
+    else if collapsed == "/var/run"
     then "/run"
     else if lib.hasPrefix "/var/run/" collapsed
     then "/run/" + lib.removePrefix "/var/run/" collapsed
@@ -521,7 +515,9 @@
   isAgenixGenerationPath = p: let
     norm = normalizeRuntimeAbsPath p;
   in
-    builtins.any (base: norm == base || lib.hasPrefix "${base}/" norm) [
+    norm
+    == null
+    || builtins.any (base: norm == base || lib.hasPrefix "${base}/" norm) [
       "/run/agenix"
       "/run/agenix.d"
     ];
@@ -628,19 +624,18 @@
         });
     };
     isUnderBase = base: p: let
-      raw = toString base;
-      b = normalizeRuntimeAbsPath raw;
+      b = normalizeRuntimeAbsPath base;
       target = normalizeRuntimeAbsPath p;
     in
-      !(lib.hasPrefix "/" raw) || b == "/" || target == b || lib.hasPrefix "${b}/" target;
+      b == null || target == null || b == "/" || target == b || lib.hasPrefix "${b}/" target;
 
     module = {config, ...}: let
-      secretsDir = normalizeRuntimeAbsPath (config.age.secretsDir or "/run/agenix");
-      secretsMountPoint = normalizeRuntimeAbsPath (config.age.secretsMountPoint or "/run/agenix.d");
+      rawSecretsDir = toString (config.age.secretsDir or "/run/agenix");
+      rawSecretsMountPoint = toString (config.age.secretsMountPoint or "/run/agenix.d");
       safeFromAgenix =
-        !(isUnderBase (config.age.secretsDir or "/run/agenix") pathStr)
-        && !(isUnderBase (config.age.secretsMountPoint or "/run/agenix.d") pathStr);
-      guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not be under age.secretsDir (`${secretsDir}`) or age.secretsMountPoint (`${secretsMountPoint}`); agenix swaps generations and deletes `symlink = false` files written there; use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
+        !(isUnderBase rawSecretsDir pathStr)
+        && !(isUnderBase rawSecretsMountPoint pathStr);
+      guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and `path` must not be inside them (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
     in
       {
         assertions = [

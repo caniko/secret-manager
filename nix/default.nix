@@ -574,7 +574,15 @@ nix-manager-core.lib.mkManagerOutputs {
               source = "age/secrets/bad.age";
             }).module {
               config.age.secretsDir = "/var/run/custom-agenix";
-            }).age.secrets.bad-var-run-custom.path).success;
+            }).age.secrets.bad-var-run-custom.path).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-dotdot-mount";
+              path = "/dev/shm/agenix.d/1/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsMountPoint = "/var/run/../dev/shm/agenix.d";
+            }).age.secrets.bad-dotdot-mount.path).success;
       runtimeDefaultEval = runtimeDefault.module {config = {};};
       runtimeManagedDirEval = runtimeManagedDir.module {config = {};};
       runtimeNonRootOwnerManagedDirEval = runtimeNonRootOwnerManagedDir.module {config = {};};
