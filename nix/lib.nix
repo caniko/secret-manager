@@ -569,12 +569,8 @@
   }: let
     pathStr = toString path;
     dirStr = builtins.dirOf pathStr;
-    validAccountId = v: builtins.isString v && builtins.match "[A-Za-z0-9._-]+" v != null;
-    validSecretName =
-      validAccountId secretName
-      && builtins.stringLength secretName <= 255
-      && secretName != "."
-      && secretName != "..";
+    validAccountId = v: builtins.isString v && builtins.match "[A-Za-z0-9_][A-Za-z0-9._-]*" v != null;
+    validFileName = v: validAccountId v && builtins.stringLength v <= 255;
     isRoot = x: x == "root" || x == "0";
     effectiveDirMode =
       if dirMode != null
@@ -595,7 +591,7 @@
     generatorConfig = normalizedGenerator.config;
 
     dirTmpfilesConfig = lib.optionalAttrs manageDir {
-      systemd.tmpfiles.settings =
+      tmpfiles.settings =
         lib.recursiveUpdate
         {
           "10-secret-manager-root"."/run/secret-manager".d = lib.mkDefault {
@@ -641,26 +637,49 @@
         !(isUnderBase rawSecretsDir pathStr)
         && !(isUnderBase rawSecretsMountPoint pathStr);
       guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and `path` must not be inside them (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
-    in
-      {
-        assertions = [
-          {
-            assertion = safeFromAgenix;
-            message = guardMsg;
-          }
-        ];
-        age.secrets.${secretName} =
-          ageConfig.age.secrets.${secretName}
-          // {
-            path = assert lib.assertMsg safeFromAgenix guardMsg; pathStr;
+      installAsService = (config.systemd.sysusers.enable or false) || (config.services.userborn.enable or false);
+      preflightName = "secret-manager-preflight-${secretName}";
+      # Activation dependencies only order snippets; abort the script to stop installation.
+      preflight = ''
+        if [ -d "${pathStr}" ]; then
+          printf '%s\n' ${lib.escapeShellArg "secret-manager.lib.mkRuntimeSecretFile (${name}): refusing to install secret onto existing directory ${pathStr}"} >&2
+          exit 1
+        fi
+      '';
+    in {
+      assertions = [
+        {
+          assertion = safeFromAgenix;
+          message = guardMsg;
+        }
+      ];
+      age.secrets.${secretName} =
+        ageConfig.age.secrets.${secretName}
+        // {
+          path = assert lib.assertMsg safeFromAgenix guardMsg; pathStr;
+        };
+      system.activationScripts = lib.mkIf (!installAsService) {
+        ${preflightName} = {
+          deps = ["specialfs"];
+          text = preflight;
+        };
+        agenixInstall.deps = [preflightName];
+      };
+      systemd =
+        dirTmpfilesConfig
+        // {
+          services = lib.mkIf installAsService {
+            agenix-install-secrets.preStart = lib.mkBefore preflight;
           };
-      }
-      // dirTmpfilesConfig;
+        };
+    };
   in
     assert lib.assertMsg (source != null)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): `source` (rekeyFile) is required";
     assert lib.assertMsg (isCanonicalAbsPath pathStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
+    assert lib.assertMsg (dirStr != "/" && pathStr != "/run/secret-manager" && dirStr != "/run/secret-manager")
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not target a top-level path, `/run/secret-manager`, or one of its direct children";
     # Agenix interpolates this path into a double-quoted activation script argument.
     assert lib.assertMsg (builtins.match "/[A-Za-z0-9._/@:+-]+" pathStr != null)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must contain only shell-safe characters (letters, digits, and `._/@:+-`)";
@@ -670,10 +689,12 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not be under `/run/agenix` or `/run/agenix.d` (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
     assert lib.assertMsg (!manageDir || isOwnedRuntimeDir dirStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a plain subdirectory name under `/run/secret-manager/` matching `[A-Za-z0-9][A-Za-z0-9._-]*` (refusing `${dirStr}`)";
-    assert lib.assertMsg validSecretName
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): `secretName` must match [A-Za-z0-9._-]+, be at most 255 bytes, and not be `.` or `..`";
+    assert lib.assertMsg (validFileName secretName)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): `secretName` must match [A-Za-z0-9_][A-Za-z0-9._-]* and be at most 255 bytes";
+    assert lib.assertMsg (!manageDir || validFileName tmpfilesName)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): `tmpfilesName` must match [A-Za-z0-9_][A-Za-z0-9._-]* and be at most 255 bytes";
     assert lib.assertMsg (validAccountId owner && validAccountId group && validAccountId dirGroup)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): `owner`, `group`, and `dirGroup` must be strings matching [A-Za-z0-9._-]+";
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): `owner`, `group`, and `dirGroup` must be strings matching [A-Za-z0-9_][A-Za-z0-9._-]*";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validDirMode effectiveDirMode)

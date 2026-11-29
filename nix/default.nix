@@ -460,19 +460,32 @@ nix-manager-core.lib.mkManagerOutputs {
             dirGroup = "root";
           }
           // overrides))).success;
-      shellActiveAccountsBlocked =
-        builtins.all (field: rejectsRuntimeSecret {${field} = "$USER";}) ["owner" "group" "dirGroup"];
+      directoryTargetsBlocked = builtins.all (path: rejectsRuntimeSecret {inherit path;}) [
+        "/run"
+        "/tmp"
+        "/run/secret-manager"
+        "/run/secret-manager/onlydir"
+      ];
+      unsafeAccountsBlocked = builtins.all (
+        field: builtins.all (value: rejectsRuntimeSecret {${field} = value;}) ["$USER" "-R"]
+      ) ["owner" "group" "dirGroup"];
       unsafeSecretNamesBlocked = builtins.all (secretName: rejectsRuntimeSecret {inherit secretName;}) [
         "token$USER"
         "token`id`"
         "token\"quoted\""
         "token;id"
         "token/path"
+        "-token"
         ""
         "."
         ".."
         (lib.concatStrings (lib.replicate 256 "a"))
       ];
+      unsafeTmpfilesNamesBlocked = builtins.all (tmpfilesName:
+        rejectsRuntimeSecret {
+          inherit tmpfilesName;
+          manageDir = true;
+        }) ["../escape" "a/b" "-tmpfiles" "" "." ".." (lib.concatStrings (lib.replicate 256 "a"))];
       sharedRootBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-root";
@@ -640,6 +653,29 @@ nix-manager-core.lib.mkManagerOutputs {
               config.age.secretsMountPoint = "/var/run/../dev/shm/agenix.d";
             }).age.secrets.bad-dotdot-mount.path).success;
       runtimeDefaultEval = runtimeDefault.module {config = {};};
+      evalRuntimePreflight = sysusers:
+        (import (pkgs.path + "/nixos/lib/eval-config.nix") {
+          inherit pkgs;
+          system = null;
+          modules = [
+            runtimeDefault.module
+            ({config, ...}: {
+              options.age.secrets = lib.mkOption {type = lib.types.attrsOf lib.types.raw;};
+              config = {
+                systemd.sysusers.enable = sysusers;
+                system.activationScripts.agenixInstall = lib.mkIf (!sysusers) {
+                  deps = ["specialfs"];
+                  text = "true";
+                };
+                systemd.services.agenix-install-secrets.preStart = lib.mkIf sysusers "echo existing-pre-start";
+              };
+            })
+          ];
+        }).config;
+      activationPreflight = (evalRuntimePreflight false).system.activationScripts;
+      servicePreStart = (evalRuntimePreflight true).systemd.services.agenix-install-secrets.preStart;
+      preflightName = "secret-manager-preflight-nexus-token";
+      directoryTest = ''[ -d "/run/nexus/token" ]'';
       runtimeManagedDirEval = runtimeManagedDir.module {config = {};};
       runtimeNonRootOwnerManagedDirEval = runtimeNonRootOwnerManagedDir.module {config = {};};
       runtimeRootOnlyManagedDirEval = runtimeRootOnlyManagedDir.module {config = {};};
@@ -676,7 +712,13 @@ nix-manager-core.lib.mkManagerOutputs {
       assert runtimeDefaultEval.age.secrets.nexus-token.symlink == false;
       assert runtimeDefaultEval.age.secrets.nexus-token.mode == "0400";
       assert runtimeDefaultEval.age.secrets.nexus-token.owner == "nexus";
-      assert !(runtimeDefaultEval ? systemd);
+      assert !(runtimeDefaultEval.systemd ? tmpfiles);
+      assert activationPreflight.${preflightName}.deps == ["specialfs"];
+      assert builtins.elem preflightName activationPreflight.agenixInstall.deps;
+      assert builtins.elem "specialfs" activationPreflight.agenixInstall.deps;
+      assert lib.hasInfix directoryTest activationPreflight.${preflightName}.text;
+      assert lib.hasPrefix activationPreflight.${preflightName}.text servicePreStart;
+      assert lib.hasInfix "echo existing-pre-start" servicePreStart;
       assert runtimeManagedDirEval.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/secret-manager/nexus".d
       == {
         mode = "0710";
@@ -704,8 +746,10 @@ nix-manager-core.lib.mkManagerOutputs {
       };
       assert nonCanonicalPathBlocked;
       assert shellActivePathsBlocked;
-      assert shellActiveAccountsBlocked;
+      assert directoryTargetsBlocked;
+      assert unsafeAccountsBlocked;
       assert unsafeSecretNamesBlocked;
+      assert unsafeTmpfilesNamesBlocked;
       assert sharedRootBlocked;
       assert groupWritableDirBlocked;
       assert worldWritableDirBlocked;

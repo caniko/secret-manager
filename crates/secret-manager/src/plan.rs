@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nix_manager_core::exec;
 
@@ -644,8 +644,23 @@ fn stage_paths(repo_root: &Path, paths: &[PathBuf], no_stage: bool) -> Result<()
 
 fn validate_module_destinations(repo_root: &Path, modules: &[RenderedModule]) -> Result<()> {
     validate_module_containment(repo_root, modules)?;
+    let mut destinations = HashMap::new();
     for module in modules {
         let path = repo_root.join(&module.path);
+        let resolved: PathBuf = path
+            .components()
+            .filter(|component| *component != Component::CurDir)
+            .collect();
+        if let Some(previous) = destinations.insert(resolved, module) {
+            bail!(
+                "duplicate module destination {} for targets {:?} ({}) and {:?} ({})",
+                path.display(),
+                previous.stack,
+                previous.secret_path.display(),
+                module.stack,
+                module.secret_path.display()
+            );
+        }
         if path.exists() {
             bail!(
                 "{} already exists — pick a different --name.",
@@ -1316,6 +1331,43 @@ mod tests {
             assert_eq!(fs::read_to_string(&outside_default).unwrap(), original);
             assert_eq!(fs::read_dir(&sibling).unwrap().count(), 1);
             assert!(!root.join("leaf/token.nix").exists());
+        }
+    }
+
+    #[test]
+    fn module_preflight_rejects_colliding_host_targets_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("wiring");
+        fs::create_dir(&dir).unwrap();
+        let original = "{\n  imports = [ ];\n}\n";
+        let default_nix = dir.join("default.nix");
+        fs::write(&default_nix, original).unwrap();
+        let targets = ["atlas", "murph"].map(|host| {
+            TargetSpec::System(crate::render::SystemTarget {
+                host: host.into(),
+                slug: "token".into(),
+                age_name: "token".into(),
+                env_vars: Vec::new(),
+                services: Vec::new(),
+                file_path: None,
+            })
+        });
+        let layout = RenderLayout {
+            system_module_dir: "wiring".into(),
+            ..RenderLayout::generic()
+        };
+        let mut modules =
+            render_modules_with_layout(Path::new("age"), &targets, None, None, &layout).unwrap();
+
+        for path in ["wiring/token.nix", "./wiring/token.nix"] {
+            modules[1].path = path.into();
+            let err = write_modules(root, &modules).unwrap_err().to_string();
+            for part in ["duplicate module destination", path, "atlas", "murph"] {
+                assert!(err.contains(part), "{err}");
+            }
+            assert!(!dir.join("token.nix").exists());
+            assert_eq!(fs::read_to_string(&default_nix).unwrap(), original);
         }
     }
 
