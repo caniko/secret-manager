@@ -25,13 +25,71 @@ pub fn string_literal(value: &str) -> String {
     pklx::pkl_string_literal(value)
 }
 
+/// Match Java's `Path.toUri()` (used by official Pkl's `reflect.moduleOf(module).uri`):
+/// percent-encode ASCII bytes outside RFC 3986 `pchar` / `/`, and keep printable
+/// non-ASCII Unicode characters unencoded.
+fn file_path_to_pkl_uri(path: &Path) -> Result<String> {
+    ensure!(
+        path.is_absolute(),
+        "cannot represent relative path {} as a file URI",
+        path.display()
+    );
+    let Some(path_str) = path.to_str() else {
+        return url::Url::from_file_path(path)
+            .map(String::from)
+            .map_err(|()| anyhow::anyhow!("cannot represent {} as a file URI", path.display()));
+    };
+    let mut uri = String::with_capacity("file://".len() + path_str.len());
+    uri.push_str("file://");
+    for ch in path_str.chars() {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            let unescaped = b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'/' | b'-'
+                        | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'@'
+                );
+            if unescaped {
+                uri.push(ch);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(uri, "%{b:02X}");
+            }
+        } else if !ch.is_control() && !ch.is_whitespace() {
+            uri.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in ch.encode_utf8(&mut buf).as_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(uri, "%{b:02X}");
+            }
+        }
+    }
+    Ok(uri)
+}
+
 pub(crate) fn validate_with_official_pkl_with_bin(
     path: &Path,
     candidate: &str,
     bin: &Path,
 ) -> Result<()> {
-    let uri = url::Url::from_file_path(path)
-        .map_err(|()| anyhow::anyhow!("cannot represent {} as a file URI", path.display()))?;
+    let uri = file_path_to_pkl_uri(path)?;
     let mut child = Server(
         Command::new(bin)
             .arg("server")
@@ -152,11 +210,9 @@ fn evaluate_candidate(
     for (key, value) in [
         ("moduleUri", uri),
         ("moduleText", candidate),
-        // Custom output.value can hide scopes from Pkl's lazy type checks.
-        (
-            "expr",
-            "List(output.text, new PcfRenderer {}.renderValue(scopes))",
-        ),
+        // Custom output.value can hide scopes from Pkl's lazy type checks, and
+        // forcing output.text breaks valid registries with `output { value = "ignored" }`.
+        ("expr", "new PcfRenderer {}.renderValue(List(this, scopes))"),
     ] {
         write_string(input, key)?;
         write_string(input, value)?;

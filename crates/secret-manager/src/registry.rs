@@ -2116,7 +2116,7 @@ mod tests {
         );
         fs::write(dir.path().join("Constrained.pkl"), constrained).unwrap();
         let path = dir.path().join("registry.pkl");
-        let initial = b"amends \"Constrained.pkl\"\noutput { value = new Dynamic {} }\n";
+        let initial = b"amends \"Constrained.pkl\"\noutput { value = \"ignored\" }\n";
         fs::write(&path, initial).unwrap();
         let args = |id: &str| RunnerEnvAddArgs {
             registry: path.clone(),
@@ -2172,7 +2172,7 @@ mod tests {
     #[test]
     fn runner_env_add_validates_using_the_final_file_uri() {
         let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path().join("uri #%?");
+        let parent = dir.path().join("uri #%? café");
         fs::create_dir(&parent).unwrap();
         let schema_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
@@ -2184,7 +2184,7 @@ mod tests {
         let initial = "amends \"SecretRegistry.pkl\"\n";
         for (negation, suffix) in [
             ("!", "/registry.pkl"),
-            ("", "/uri%20%23%25%3F/registry.pkl"),
+            ("", "/uri%20%23%25%3F%20café/registry.pkl"),
         ] {
             let constrained = schema.replace(
                 "scopes: Mapping<String, EnvRegistry>",
@@ -2226,6 +2226,7 @@ mod tests {
         let path = dir.path().join("registry.pkl");
         for output in [
             "",
+            "output { value = \"ignored\" }\n",
             "output { renderer = new JsonRenderer {}; value = new Dynamic { label = trace(\"ok\") } }\n",
         ] {
             fs::write(
