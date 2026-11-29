@@ -489,12 +489,39 @@
     lib.hasPrefix "/run/secret-manager/" dir
     && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" (lib.removePrefix "/run/secret-manager/" dir) != null;
 
+  # Normalize an absolute path lexically (collapsing `//`, `.`, `..`) and fold
+  # the standard NixOS `/var/run` -> `/run` symlink alias so path comparisons
+  # catch both spellings on either side.
+  normalizeRuntimeAbsPath = p: let
+    raw = toString p;
+    segs = builtins.filter (s: s != "" && s != ".") (lib.splitString "/" raw);
+    resolved =
+      builtins.foldl' (
+        acc: seg:
+          if seg == ".."
+          then
+            if acc == []
+            then []
+            else lib.init acc
+          else acc ++ [seg]
+      ) []
+      segs;
+    collapsed = "/" + builtins.concatStringsSep "/" resolved;
+  in
+    if collapsed == "/var/run"
+    then "/run"
+    else if lib.hasPrefix "/var/run/" collapsed
+    then "/run/" + lib.removePrefix "/var/run/" collapsed
+    else collapsed;
+
   # Default agenix generation paths: `symlink = false` must never write into
   # `age.secretsDir` (`/run/agenix`) or `age.secretsMountPoint` (`/run/agenix.d`)
   # because agenix swaps generations and deletes files written through the old
   # generation symlink.
-  isAgenixGenerationPath = p:
-    builtins.any (base: p == base || lib.hasPrefix "${base}/" p) [
+  isAgenixGenerationPath = p: let
+    norm = normalizeRuntimeAbsPath p;
+  in
+    builtins.any (base: norm == base || lib.hasPrefix "${base}/" norm) [
       "/run/agenix"
       "/run/agenix.d"
     ];
@@ -600,31 +627,16 @@
           inherit settings;
         });
     };
-    normalizeAbsPath = p: let
-      raw = toString p;
-      segs = builtins.filter (s: s != "" && s != ".") (lib.splitString "/" raw);
-      resolved =
-        builtins.foldl' (
-          acc: seg:
-            if seg == ".."
-            then
-              if acc == []
-              then []
-              else lib.init acc
-            else acc ++ [seg]
-        ) []
-        segs;
-    in
-      "/" + builtins.concatStringsSep "/" resolved;
     isUnderBase = base: p: let
       raw = toString base;
-      b = normalizeAbsPath raw;
+      b = normalizeRuntimeAbsPath raw;
+      target = normalizeRuntimeAbsPath p;
     in
-      !(lib.hasPrefix "/" raw) || b == "/" || p == b || lib.hasPrefix "${b}/" p;
+      !(lib.hasPrefix "/" raw) || b == "/" || target == b || lib.hasPrefix "${b}/" target;
 
     module = {config, ...}: let
-      secretsDir = normalizeAbsPath (config.age.secretsDir or "/run/agenix");
-      secretsMountPoint = normalizeAbsPath (config.age.secretsMountPoint or "/run/agenix.d");
+      secretsDir = normalizeRuntimeAbsPath (config.age.secretsDir or "/run/agenix");
+      secretsMountPoint = normalizeRuntimeAbsPath (config.age.secretsMountPoint or "/run/agenix.d");
       safeFromAgenix =
         !(isUnderBase (config.age.secretsDir or "/run/agenix") pathStr)
         && !(isUnderBase (config.age.secretsMountPoint or "/run/agenix.d") pathStr);

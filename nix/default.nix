@@ -553,7 +553,7 @@ nix-manager-core.lib.mkManagerOutputs {
         !(builtins.tryEval
           ((secretLib.mkRuntimeSecretFile {
               name = "bad-custom-agenix-mount";
-              path = "/var/run/custom-agenix.d/1/token";
+              path = "/run/custom-agenix.d/1/token";
               source = "age/secrets/bad.age";
             }).module {
               config.age = {
@@ -561,6 +561,20 @@ nix-manager-core.lib.mkManagerOutputs {
                 secretsMountPoint = "/var/run/custom-agenix.d";
               };
             }).age.secrets.bad-custom-agenix-mount.path).success;
+      varRunAgenixAliasBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-var-run-agenix";
+          path = "/var/run/agenix/token";
+          source = "age/secrets/bad.age";
+        })).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-var-run-custom";
+              path = "/run/custom-agenix/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsDir = "/var/run/custom-agenix";
+            }).age.secrets.bad-var-run-custom.path).success;
       runtimeDefaultEval = runtimeDefault.module {config = {};};
       runtimeManagedDirEval = runtimeManagedDir.module {config = {};};
       runtimeNonRootOwnerManagedDirEval = runtimeNonRootOwnerManagedDir.module {config = {};};
@@ -641,6 +655,7 @@ nix-manager-core.lib.mkManagerOutputs {
       assert agenixMountPointBlocked;
       assert customAgenixDirBlocked;
       assert customAgenixMountPointBlocked;
+      assert varRunAgenixAliasBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

@@ -707,12 +707,34 @@ pub(crate) fn stage_source(repo_root: &Path, rel: &Path, no_stage: bool) -> Resu
 /// Fail when git ignores any of `rels`: staging would then add the others and
 /// leave the index out of step with a rollback.
 fn refuse_ignored(repo_root: &Path, rels: &[&Path]) -> Result<()> {
-    // Prefix repo-relative paths with `./` so leading Git pathspec magic such
-    // as `:(top)...` is checked literally (`check-ignore` rejects `--literal-pathspecs`).
-    let literal_rels: Vec<PathBuf> = rels.iter().map(|rel| Path::new(".").join(rel)).collect();
+    // Check exact index membership with literal pathspecs first, then check
+    // untracked paths with `check-ignore --no-index` (prefixed with `./` so
+    // leading Git pathspec magic like `:(top)...` stays literal). This prevents
+    // a tracked file (e.g. `star-good.age`) from masking an ignored literal
+    // path containing glob characters (e.g. `star*.age`).
+    let mut untracked = Vec::new();
+    for rel in rels {
+        let listed = store_command("git")
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .arg(rel)
+            .current_dir(repo_root)
+            .output()
+            .context("running git ls-files")?;
+        ensure!(
+            listed.status.success(),
+            "git ls-files failed ({})",
+            listed.status
+        );
+        if listed.stdout.is_empty() {
+            untracked.push(Path::new(".").join(rel));
+        }
+    }
+    if untracked.is_empty() {
+        return Ok(());
+    }
     let status = store_command("git")
-        .args(["check-ignore", "--"])
-        .args(&literal_rels)
+        .args(["check-ignore", "--no-index", "--"])
+        .args(&untracked)
         .current_dir(repo_root)
         .stdout(std::process::Stdio::null())
         .status()
