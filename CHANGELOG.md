@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported Paradigm 2 Nix helpers in `secret-manager.lib`: open/passthrough
+  custom generators (`dependencies`, `settings`, `intermediary`) in `mkSecret`
+  and `mkSharedSecret`, `normalizeGeneratorDeps`, `mkDependentGenerator`,
+  `mkRuntimeSecretFile`, `mkCredentialBinding`, and `mkTokenImportApp`.
+- Added the `secret-manager import-token` CLI command and `token_import` module
+  for runtime stdin-to-agenix ciphertext import over `StreamEncryptor`.
+- Added the Paradigm 1 `garage-env` agenix-rekey generator for Garage RPC,
+  admin, and optional metrics tokens.
+- Added `render::RenderLayout` (`StoreEnv::render_layout`),
+  `release_signing::CliGuidance`, and `--scope` on `forgejo runner-env add` to
+  decouple consumer repository layouts and CLI guidance from the engine.
+
+### Changed
+
+- Deprecated the built-in `detritus-tokens` generator (controlled by
+  `includeDeprecated ? true` in `mkGenerators`) in favor of `rs-detritus`
+  defining its own generator via `secret-manager.lib.mkDependentGenerator`.
+- Deprecated consumer-named `canPersonalPcEnv` and `sharedPersonalPcEnv` root
+  properties in `pkl/SecretRegistry.pkl` in favor of generic `scopes`, and
+  stopped synthesizing them automatically during Nix/JSON exports.
+
 ## [0.8.0] - 2026-11-27
 
 ### Added
