@@ -882,6 +882,12 @@ fn strip_pkl_comments_permissive(src: &str, path: &Path) -> Result<String> {
                 path.display()
             );
         }
+        if bytes[i] == b'@' {
+            bail!(
+                "unsupported Pkl annotation in inherited module {}; edit the registry manually",
+                path.display()
+            );
+        }
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -1012,51 +1018,35 @@ fn has_pkl_class_decl(cleaned: &str, class_name: &str) -> bool {
 
 /// Find a top-level `scopes` declaration (with optional `: <Type>` and/or
 /// `= new Mapping<...> { ... }`) in a comment-stripped parent module, even
-/// when declared without an initializer (`scopes: Mapping<String, Source>`).
+/// when declared without an initializer (`scopes: Mapping<String, Source>`)
+/// or preceded by another declaration on the same line.
 fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Option<ScopesSpan>> {
     let bytes = cleaned.as_bytes();
     let mut i = 0;
     let mut depth: usize = 0;
-    let mut line_start = true;
+    let mut found: Option<ScopesSpan> = None;
     while i < bytes.len() {
         if let Some(end) = skip_any_pkl_string_end(cleaned, i) {
             i = end;
-            line_start = false;
             continue;
         }
-        if depth == 0 && line_start {
-            if bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' || bytes[i] == b'\n' {
-                i += 1;
-                continue;
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
+        let preceded_by_dot = i > 0 && bytes[i - 1] == b'.';
+        if depth == 0
+            && at_word_start
+            && !preceded_by_dot
+            && cleaned[i..].starts_with("scopes")
+            && is_ident_boundary_byte(bytes.get(i + "scopes".len()))
+        {
+            let mut peek = i + "scopes".len();
+            while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
+                peek += 1;
             }
-            loop {
-                let mut matched = false;
-                for modifier in ["fixed", "hidden", "abstract", "external", "local"] {
-                    if cleaned[i..].starts_with(modifier)
-                        && bytes
-                            .get(i + modifier.len())
-                            .is_some_and(|b| b.is_ascii_whitespace())
-                    {
-                        i += modifier.len();
-                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    break;
-                }
-            }
-            if cleaned[i..].starts_with("scopes")
-                && bytes
-                    .get(i + "scopes".len())
-                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'{'))
-            {
-                let mut j = i + "scopes".len();
+            if matches!(bytes.get(peek), Some(b':' | b'=' | b'{')) {
+                let mut j = peek;
                 let mut colon_pos = None;
                 let mut equals_pos = None;
+                let mut parsed: Option<ScopesSpan> = None;
                 while j < bytes.len() {
                     if let Some(end) = skip_any_pkl_string_end(cleaned, j) {
                         j = end;
@@ -1082,14 +1072,15 @@ fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Opti
                                 }
                                 None => None,
                             };
-                            return Ok(Some(ScopesSpan {
+                            parsed = Some(ScopesSpan {
                                 open_brace: j,
                                 close_end: j,
                                 is_amendment_block: equals_pos.is_none(),
                                 needs_mapping_type: false,
                                 type_annotation,
                                 rhs_mapping_type,
-                            }));
+                            });
+                            break;
                         }
                         b'\n' | b'\r' | b';' => {
                             // Type-only declaration without initializer, e.g.
@@ -1098,14 +1089,15 @@ fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Opti
                                 && equals_pos.is_none()
                             {
                                 let type_annotation = Some(cleaned[c + 1..j].trim().to_string());
-                                return Ok(Some(ScopesSpan {
+                                parsed = Some(ScopesSpan {
                                     open_brace: j,
                                     close_end: j,
                                     is_amendment_block: false,
                                     needs_mapping_type: false,
                                     type_annotation,
                                     rhs_mapping_type: None,
-                                }));
+                                });
+                                break;
                             }
                             if equals_pos.is_some() {
                                 bail!(
@@ -1119,32 +1111,48 @@ fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Opti
                     }
                     j += 1;
                 }
-                if let Some(c) = colon_pos
-                    && equals_pos.is_none()
-                {
-                    let type_annotation = Some(cleaned[c + 1..].trim().to_string());
-                    return Ok(Some(ScopesSpan {
-                        open_brace: bytes.len(),
-                        close_end: bytes.len(),
-                        is_amendment_block: false,
-                        needs_mapping_type: false,
-                        type_annotation,
-                        rhs_mapping_type: None,
-                    }));
+                if parsed.is_none() {
+                    if let Some(c) = colon_pos
+                        && equals_pos.is_none()
+                    {
+                        let type_annotation = Some(cleaned[c + 1..].trim().to_string());
+                        parsed = Some(ScopesSpan {
+                            open_brace: bytes.len(),
+                            close_end: bytes.len(),
+                            is_amendment_block: false,
+                            needs_mapping_type: false,
+                            type_annotation,
+                            rhs_mapping_type: None,
+                        });
+                    } else if equals_pos.is_some() {
+                        bail!(
+                            "unsupported inherited `scopes` expression in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
                 }
+                if let Some(span) = parsed {
+                    if found.is_some() {
+                        bail!(
+                            "multiple inherited `scopes` declarations in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    found = Some(span);
+                }
+                i = j;
+                continue;
             }
-            line_start = false;
         }
         match bytes[i] {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
-            b'\n' | b'\r' => line_start = true,
-            b';' if depth == 0 => line_start = true,
             _ => {}
         }
-        i += 1;
+        let ch = cleaned[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Return true if the candidate module may define or re-export Pkl classes
@@ -1392,6 +1400,12 @@ fn strip_pkl_comments_strict(src: &str, path: &Path) -> Result<String> {
             }
             continue;
         }
+        if bytes[i] == b'@' {
+            bail!(
+                "unsupported Pkl annotation in {}; edit the registry manually",
+                path.display()
+            );
+        }
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -1548,6 +1562,26 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 }
             }
             line_start = false;
+        } else if depth == 0
+            && !in_scopes
+            && (i == 0 || is_ident_boundary_byte(bytes.get(i - 1)))
+            && !(i > 0 && bytes[i - 1] == b'.')
+            && src[i..].starts_with("scopes")
+            && is_ident_boundary_byte(bytes.get(i + "scopes".len()))
+        {
+            let mut peek = i + "scopes".len();
+            while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
+                peek += 1;
+            }
+            if matches!(bytes.get(peek), Some(b':' | b'=' | b'{'))
+                || (bytes.get(peek) == Some(&b'/')
+                    && matches!(bytes.get(peek + 1), Some(b'/' | b'*')))
+            {
+                bail!(
+                    "unsupported inline `scopes` syntax in {}; edit the registry manually",
+                    path.display()
+                );
+            }
         }
 
         match bytes[i] {
@@ -2878,6 +2912,21 @@ mod tests {
             "extends \"OpenBase.pkl\"\n`scopes`: Mapping<String, Source> = new {}\n",
         )
         .unwrap();
+        fs::write(
+            two_dir.join("ParentAnnotatedBadScopes.pkl"),
+            "extends \"OpenBase.pkl\"\n@Deprecated {} scopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentInlineBadScopes.pkl"),
+            "extends \"OpenBase.pkl\"\nlocal x = 1 scopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentEofExprScopes.pkl"),
+            "extends \"OpenBase.pkl\"\nlocal m: Mapping<String, Source> = new {}\nscopes = m",
+        )
+        .unwrap();
         for parent_name in [
             "ParentBacktickBraceBeforeScopes.pkl",
             "ParentQuotedScopes.pkl",
@@ -2963,6 +3012,18 @@ mod tests {
             (
                 "child-quoted-scopes.pkl",
                 "amends \"ParentQuotedScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-annotated-bad-scopes.pkl",
+                "amends \"ParentAnnotatedBadScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-inline-bad-scopes.pkl",
+                "amends \"ParentInlineBadScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-eof-expr-scopes.pkl",
+                "amends \"ParentEofExprScopes.pkl\"\nscopes = new Mapping {}\n",
             ),
         ] {
             let reg = two_dir.join(name);
