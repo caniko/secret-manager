@@ -506,13 +506,15 @@ fn update_and_validate_pkl_registry(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let prefixes: &[&str] = if has_s_alias(current) {
-        &["S.", ""]
-    } else {
-        &[""]
-    };
+    let prefixes = candidate_class_prefixes(current);
+    if prefixes.is_empty() {
+        bail!(
+            "cannot determine SecretRegistry schema alias or `amends` header in {}; edit the registry manually",
+            path.display()
+        );
+    }
     let mut last_err = None;
-    for prefix in prefixes {
+    for prefix in &prefixes {
         let scope_body = render_runner_env_scope_body(
             scope,
             scope_exists,
@@ -903,15 +905,87 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     })
 }
 
-/// Return true when the registry imports some module under the legacy `S`
-/// alias (including across line breaks or comments), signalling that
-/// `S.`-qualified rendering should be tried first before falling back to bare
-/// inherited schema class names via Pkl validation.
-fn has_s_alias(current: &str) -> bool {
-    let stripped = strip_pkl_comments(current);
+fn is_pkl_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn has_module_inheritance(stripped: &str) -> bool {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let rest = &stripped[i..];
+        let kw_len = if at_word_start && rest.starts_with("amends") {
+            Some("amends".len())
+        } else if at_word_start && rest.starts_with("extends") {
+            Some("extends".len())
+        } else {
+            None
+        };
+        if let Some(len) = kw_len {
+            let mut j = i + len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                return true;
+            }
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+/// Collect candidate Pkl class prefixes to try via Pkl validation: every
+/// imported module alias (`import "..." as <Alias>` or implicit basename alias
+/// `import ".../Name.pkl"`), followed by `""` (unqualified inherited classes)
+/// only when the registry declares `amends` or `extends`.
+fn candidate_class_prefixes(current: &str) -> Vec<String> {
+    let stripped = strip_pkl_comments(current);
+    let bytes = stripped.as_bytes();
+    let mut prefixes = Vec::new();
+    let mut push_unique = |prefix: String| {
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    };
+
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
         let at_word_start =
             i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         let rest = &stripped[i..];
@@ -928,41 +1002,60 @@ fn has_s_alias(current: &str) -> bool {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
+                let uri_start = j + 1;
+                j = uri_start;
                 while j < bytes.len() {
                     if bytes[j] == b'\\' {
                         j = (j + 2).min(bytes.len());
                     } else if bytes[j] == b'"' {
-                        j += 1;
                         break;
                     } else {
                         j += 1;
                     }
                 }
+                let uri = &stripped[uri_start..j];
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                }
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if stripped[j..].starts_with("as") {
+                if stripped[j..].starts_with("as")
+                    && bytes.get(j + 2).is_some_and(|b| b.is_ascii_whitespace())
+                {
                     j += 2;
-                    let as_ws_start = j;
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if j > as_ws_start
-                        && stripped[j..].starts_with('S')
-                        && bytes
-                            .get(j + 1)
-                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    let alias_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
                     {
-                        return true;
+                        j += 1;
+                    }
+                    let alias = &stripped[alias_start..j];
+                    if is_pkl_ident(alias) {
+                        push_unique(format!("{alias}."));
+                    }
+                } else {
+                    // Implicit Pkl import alias: filename stem without `.pkl`.
+                    let file_part = uri.rsplit('/').next().unwrap_or(uri);
+                    let stem = file_part.strip_suffix(".pkl").unwrap_or(file_part);
+                    if is_pkl_ident(stem) {
+                        push_unique(format!("{stem}."));
                     }
                 }
+                i = j;
+                continue;
             }
         }
         let ch = stripped[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
-    false
+
+    if has_module_inheritance(&stripped) {
+        push_unique(String::new());
+    }
+    prefixes
 }
 
 fn render_runner_env_scope_body(
@@ -1681,16 +1774,33 @@ mod tests {
         let loaded = load_registry(&real).unwrap();
         assert!(loaded.scopes["team"].encrypted.contains_key("demo-token"));
 
-        // URI and multiline imports must still detect `as S`.
-        assert!(has_s_alias(
-            "import \"package://example.com/SecretRegistry.pkl\" as S\n"
-        ));
-        assert!(has_s_alias(
-            "import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"
-        ));
-        assert!(has_s_alias("import \"SecretRegistry.pkl\" as\n  S\n"));
-        assert!(has_s_alias("import\"SecretRegistry.pkl\"as\n  S\n"));
-        assert!(!has_s_alias("import \"SecretRegistry.pkl\" as Scope\n"));
+        // URI, multiline, custom-alias, and implicit imports must detect aliases accurately.
+        assert_eq!(
+            candidate_class_prefixes("import \"package://example.com/SecretRegistry.pkl\" as S\n"),
+            vec!["S."]
+        );
+        assert_eq!(
+            candidate_class_prefixes(
+                "import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"
+            ),
+            vec!["S."]
+        );
+        assert_eq!(
+            candidate_class_prefixes("import \"SecretRegistry.pkl\" as\n  S\n"),
+            vec!["S."]
+        );
+        assert_eq!(
+            candidate_class_prefixes("import\"SecretRegistry.pkl\"as\n  Registry\n"),
+            vec!["Registry."]
+        );
+        assert_eq!(
+            candidate_class_prefixes("import \"SecretRegistry.pkl\"\n"),
+            vec!["SecretRegistry."]
+        );
+        assert_eq!(
+            candidate_class_prefixes("amends \"SecretRegistry.pkl\"\n"),
+            vec![""]
+        );
         assert!(
             find_top_level_scopes_span(
                 "scopes/* note */ {\n  [\"team\"] = new EnvRegistry {}\n}\n",
