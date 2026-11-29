@@ -515,14 +515,16 @@ fn update_and_validate_pkl_registry(
         );
     }
 
-    // Filter candidate prefixes to those whose target module actually defines
-    // SecretRegistry's schema classes (`EnvRegistry` and `EncryptedSecret` with
-    // their schema defaults), and refuse if more than one distinct schema
-    // module is referenced: `pklr` does not enforce official Pkl's nominal
-    // module identity across property type annotations and initializers.
+    // Filter candidate prefixes to those whose target module may define
+    // `EnvRegistry` (failing closed on probe errors or partial/older schema
+    // versions that omit `runnerFileEnv`), and refuse if more than one
+    // distinct schema module is referenced: `pklr` does not enforce official
+    // Pkl's nominal module identity across property type annotations and
+    // initializers.
+    let has_inheritance = prefixes.iter().any(|c| c.prefix.is_empty());
     let schema_prefixes: Vec<(String, &CandidatePrefix)> = prefixes
         .iter()
-        .filter(|c| probe_defines_secret_registry_schema(parent, c))
+        .filter(|c| probe_may_define_env_registry(parent, c))
         .map(|c| (canonical_module_id(parent, &c.uri), c))
         .collect();
     if schema_prefixes.is_empty() {
@@ -553,7 +555,13 @@ fn update_and_validate_pkl_registry(
             &args.env,
             instances,
         );
-        let candidate = splice_scopes_amendment(current, scopes_span.as_ref(), &scope_body, prefix);
+        let candidate = splice_scopes_amendment(
+            current,
+            scopes_span.as_ref(),
+            &scope_body,
+            prefix,
+            has_inheritance,
+        );
 
         let mut temp = tempfile::Builder::new()
             .prefix(".secret-manager-registry-")
@@ -619,34 +627,25 @@ fn canonical_module_id(parent: &Path, uri: &str) -> String {
         .unwrap_or_else(|_| uri.to_string())
 }
 
-fn probe_defines_secret_registry_schema(parent: &Path, candidate: &CandidatePrefix) -> bool {
+/// Return true if the candidate module may define an `EnvRegistry` class (including
+/// older/partial schema versions without `runnerFileEnv` or with required fields).
+/// Only returns false when `pklr` positively evaluates `new Probe.EnvRegistry {}`
+/// as an empty dynamic object with no class defaults, proving the module is a
+/// non-schema helper.
+fn probe_may_define_env_registry(parent: &Path, candidate: &CandidatePrefix) -> bool {
     let uri = &candidate.uri;
     let probe = if candidate.prefix.is_empty() {
         format!(
             "amends \"{uri}\"\n\
              scopes {{\n  \
-               [\"e\"] = new EnvRegistry {{}}\n  \
-               [\"s\"] = new EnvRegistry {{\n    \
-                 encrypted {{\n      \
-                   [\"p\"] = new EncryptedSecret {{\n        \
-                     source = new Source {{ kind = \"module\"; name = \"p\"; relative = \"p.age\" }}\n      \
-                   }}\n    \
-                 }}\n  \
-               }}\n\
+               [\"e\"] = new EnvRegistry {{}}\n\
              }}\n"
         )
     } else {
         format!(
             "import \"{uri}\" as Probe\n\
              scopes = new Mapping {{\n  \
-               [\"e\"] = new Probe.EnvRegistry {{}}\n  \
-               [\"s\"] = new Probe.EnvRegistry {{\n    \
-                 encrypted = new Mapping {{\n      \
-                   [\"p\"] = new Probe.EncryptedSecret {{\n        \
-                     source = new Probe.Source {{ kind = \"module\"; name = \"p\"; relative = \"p.age\" }}\n      \
-                   }}\n    \
-                 }}\n  \
-               }}\n\
+               [\"e\"] = new Probe.EnvRegistry {{}}\n\
              }}\n"
         )
     };
@@ -655,28 +654,22 @@ fn probe_defines_secret_registry_schema(parent: &Path, candidate: &CandidatePref
         .suffix(".pkl")
         .tempfile_in(parent)
     else {
-        return false;
+        return true;
     };
     if temp.write_all(probe.as_bytes()).is_err() {
-        return false;
+        return true;
     }
     let Ok(val) = pkl::load_sync::<serde_json::Value>(temp.path()) else {
-        return false;
+        return true;
     };
-    let Some(scopes) = val.get("scopes").and_then(|v| v.as_object()) else {
-        return false;
+    let Some(env) = val
+        .get("scopes")
+        .and_then(|v| v.get("e"))
+        .and_then(|v| v.as_object())
+    else {
+        return true;
     };
-    let has_env_defaults = scopes
-        .get("e")
-        .and_then(|v| v.as_object())
-        .is_some_and(|env| env.contains_key("encrypted") && env.contains_key("plain"));
-    let has_secret_defaults = scopes
-        .get("s")
-        .and_then(|v| v.get("encrypted"))
-        .and_then(|v| v.get("p"))
-        .and_then(|v| v.as_object())
-        .is_some_and(|sec| sec.contains_key("env") && sec.contains_key("runnerFileEnv"));
-    has_env_defaults && has_secret_defaults
+    !env.is_empty()
 }
 
 struct ScopesSpan {
@@ -685,7 +678,8 @@ struct ScopesSpan {
     /// Byte offset immediately after the last closing `}` (including chained `{ ... }`).
     close_end: usize,
     /// True when written as `scopes { ... }` without `=` (normalized to
-    /// `scopes = (super.scopes) { ... }` when chaining a trailing `{ ... }`).
+    /// `scopes = (super.scopes) { ... }` when inheriting, or
+    /// `scopes = new Mapping<String, <prefix>EnvRegistry> { ... }` when standalone).
     is_amendment_block: bool,
     /// True when written with bare `= new { ... }` (rewritten to `= new Mapping { ... }`
     /// so official Pkl can infer the amended parent type across chained `{ ... }`).
@@ -694,18 +688,25 @@ struct ScopesSpan {
 
 /// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
 /// so both official Pkl and `pklr` accept the updated module without duplicate
-/// `scopes` definitions, or append `scopes { ... }` when inheriting `scopes`.
+/// `scopes` definitions, or append a `scopes` definition when absent.
 fn splice_scopes_amendment(
     current: &str,
     span: Option<&ScopesSpan>,
     scope_body: &str,
     class_prefix: &str,
+    has_inheritance: bool,
 ) -> String {
     if let Some(span) = span {
         let mut out = String::with_capacity(current.len() + scope_body.len() + 128);
         if span.is_amendment_block {
             out.push_str(&current[..span.open_brace]);
-            out.push_str("= (super.scopes) ");
+            if has_inheritance {
+                out.push_str("= (super.scopes) ");
+            } else {
+                out.push_str(&format!(
+                    "= new Mapping<String, {class_prefix}EnvRegistry> "
+                ));
+            }
             out.push_str(&current[span.open_brace..span.close_end]);
         } else if span.needs_mapping_type {
             out.push_str(&current[..span.open_brace]);
@@ -731,7 +732,13 @@ fn splice_scopes_amendment(
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes {\n");
+    if has_inheritance {
+        out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes {\n");
+    } else {
+        out.push_str(&format!(
+            "\n// Added by `secret-manager forgejo runner-env add`.\nscopes: Mapping<String, {class_prefix}EnvRegistry> = new Mapping<String, {class_prefix}EnvRegistry> {{\n"
+        ));
+    }
     out.push_str(scope_body);
     out.push_str("}\n");
     out
@@ -960,6 +967,19 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 i += 1;
                 continue;
             }
+            for modifier in ["fixed", "hidden"] {
+                if src[i..].starts_with(modifier)
+                    && bytes
+                        .get(i + modifier.len())
+                        .is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    i += modifier.len();
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
             if src[i..].starts_with("scopes") {
                 let after = i + "scopes".len();
                 let next_ok = bytes.get(after).is_some_and(|b| {
@@ -1012,6 +1032,9 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 }
             }
             b'\n' | b'\r' => {
+                line_start = true;
+            }
+            b';' if depth == 0 && !in_scopes => {
                 line_start = true;
             }
             _ => {}
@@ -1870,6 +1893,24 @@ mod tests {
                 "scopes: Mapping<String, S.EnvRegistry> = new {\n  [\"can\"] = new S.EnvRegistry {}\n  [\"shared\"] = new S.EnvRegistry {}\n}\ncanPersonalPcEnv: S.EnvRegistry = scopes[\"can\"]\nsharedPersonalPcEnv: S.EnvRegistry = scopes[\"shared\"]\n",
                 None,
             ),
+            (
+                "standalone-import-empty.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "",
+                None,
+            ),
+            (
+                "standalone-import-block.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "scopes {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "fixed-scopes.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "fixed scopes: Mapping<String, S.EnvRegistry> = new {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
         ] {
             let path = dir.path().join(file);
             fs::write(&path, format!("{header}{initial}")).unwrap();
@@ -2038,6 +2079,15 @@ mod tests {
         fs::create_dir_all(&two_dir).unwrap();
         fs::copy(&schema, two_dir.join("SecretRegistry.pkl")).unwrap();
         fs::copy(&schema, two_dir.join("OtherSchema.pkl")).unwrap();
+        // Older schema version that defines `EnvRegistry` without `runnerFileEnv`.
+        fs::write(
+            two_dir.join("PreviousSchema.pkl"),
+            "class Source {\n  kind: String\n  name: String\n  relative: String? = null\n}\n\
+             class EncryptedSecret {\n  source: Source\n  env: Listing<String> = new {}\n}\n\
+             class PlainSecret {\n  source: String\n  value: String\n}\n\
+             class EnvRegistry {\n  encrypted: Mapping<String, EncryptedSecret> = new {}\n  plain: Mapping<String, PlainSecret> = new {}\n}\n",
+        )
+        .unwrap();
         for (name, src) in [
             (
                 "annotated.pkl",
@@ -2080,6 +2130,12 @@ mod tests {
                 "/* /* */ import \"OtherSchema.pkl\" as Other\n\
                  import \"SecretRegistry.pkl\" as Registry\n\n\
                  scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "previous-schema-version.pkl",
+                "import \"PreviousSchema.pkl\" as Previous\n\
+                 import \"SecretRegistry.pkl\" as Current\n\n\
+                 scopes: Mapping<String, Previous.EnvRegistry> = new {}\n",
             ),
         ] {
             let reg = two_dir.join(name);

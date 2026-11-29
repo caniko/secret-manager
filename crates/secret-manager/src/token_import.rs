@@ -119,10 +119,14 @@ impl ImportTokenArgs {
                     .with_context(|| format!("encrypting {}", out.display()))?;
             } else {
                 encryptor.encrypt_new(&out, &payload).with_context(|| {
-                    format!(
-                        "encrypting {} (pass --rotate to replace an existing secret)",
-                        out.display()
-                    )
+                    if self.rotate {
+                        format!("encrypting {}", out.display())
+                    } else {
+                        format!(
+                            "encrypting {} (pass --rotate to replace an existing secret)",
+                            out.display()
+                        )
+                    }
                 })?;
             }
             drop(payload);

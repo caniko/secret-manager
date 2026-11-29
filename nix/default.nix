@@ -364,6 +364,10 @@ nix-manager-core.lib.mkManagerOutputs {
         path = "/run/agenix/detritus_tokens";
         services = ["detritus" "detritus-worker"];
       };
+      credPercent = secretLib.mkCredentialBinding {
+        name = "demo";
+        path = "/run/demo/token%0";
+      };
 
       # normalizeGeneratorDeps handles list, attrset, and null.
       depA = {
@@ -658,6 +662,9 @@ nix-manager-core.lib.mkManagerOutputs {
       assert nullGroupManagedDirBlocked;
       assert credStoreRootBlocked;
       assert credDotNameBlocked;
+      assert credPercent.sourcePath == "/run/demo/token%0";
+      assert credPercent.loadCredential == "demo:/run/demo/token%%0";
+      assert credPercent.serviceConfig.LoadCredential == ["demo:/run/demo/token%%0"];
       assert nullScriptGenBlocked;
       assert agenixDirBlocked;
       assert agenixMountPointBlocked;

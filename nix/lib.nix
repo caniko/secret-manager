@@ -695,7 +695,8 @@
       isCanonicalAbsPath pathStr
       && pathStr != builtins.storeDir
       && !(lib.hasPrefix "${builtins.storeDir}/" pathStr);
-    loadCredential = "${name}:${pathStr}";
+    escapedPath = builtins.replaceStrings ["%"] ["%%"] pathStr;
+    loadCredential = "${name}:${escapedPath}";
     unitPath = "%d/${name}";
     runtimePath = "\${CREDENTIALS_DIRECTORY}/${name}";
   in
