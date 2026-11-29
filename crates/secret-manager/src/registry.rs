@@ -508,9 +508,12 @@ fn update_and_validate_pkl_registry(
     instances: &[String],
     validate: impl Fn(&Path, &str) -> Result<()>,
 ) -> Result<()> {
-    let existing_perms = fs::metadata(path)
-        .with_context(|| format!("inspecting permissions of {}", path.display()))?
-        .permissions();
+    let existing =
+        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if !existing.is_file() {
+        bail!("{} is not a regular registry file", path.display());
+    }
+    let existing_perms = existing.permissions();
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -619,6 +622,18 @@ fn update_and_validate_pkl_registry(
             continue;
         }
 
+        let on_disk = fs::symlink_metadata(path)
+            .with_context(|| format!("rechecking registry {}", path.display()))?;
+        if !on_disk.is_file()
+            || on_disk.permissions() != existing_perms
+            || fs::read(path).with_context(|| format!("rereading registry {}", path.display()))?
+                != current.as_bytes()
+        {
+            bail!(
+                "registry {} changed during validation; refusing to replace it",
+                path.display()
+            );
+        }
         temp.persist(path)
             .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
         return Ok(());
@@ -1989,6 +2004,44 @@ mod tests {
                 "missing concurrent entry tok-{idx}"
             );
         }
+    }
+
+    #[test]
+    fn runner_env_add_preserves_concurrent_registry_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        fs::copy(schema, dir.path().join("SecretRegistry.pkl")).unwrap();
+        let path = dir.path().join("registry.pkl");
+        let current = "amends \"SecretRegistry.pkl\"\n";
+        let concurrent = format!("{current}// Concurrent edit\n");
+        fs::write(&path, current).unwrap();
+        let args = RunnerEnvAddArgs {
+            registry: path.clone(),
+            id: "demo-token".into(),
+            secret: "age/secrets/modules/demo-token.age".into(),
+            instances: vec!["runnerA".into()],
+            env: "DEMO_TOKEN_FILE".into(),
+            scope: None,
+        };
+
+        let err = update_and_validate_pkl_registry(
+            &path,
+            current,
+            "default",
+            false,
+            &args,
+            &args.instances,
+            |path, candidate| {
+                validate_with_official_pkl(path, candidate)?;
+                fs::write(path, &concurrent)?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("changed during validation"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

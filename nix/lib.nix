@@ -569,12 +569,17 @@
   }: let
     pathStr = toString path;
     dirStr = builtins.dirOf pathStr;
-    nonEmptyStr = v: builtins.isString v && v != "";
+    validAccountId = v: builtins.isString v && builtins.match "[A-Za-z0-9._-]+" v != null;
+    validSecretName =
+      validAccountId secretName
+      && builtins.stringLength secretName <= 255
+      && secretName != "."
+      && secretName != "..";
     isRoot = x: x == "root" || x == "0";
     effectiveDirMode =
       if dirMode != null
       then dirMode
-      else if nonEmptyStr dirGroup && !(isRoot dirGroup)
+      else if !(isRoot dirGroup)
       then "0710"
       else "0700";
 
@@ -665,8 +670,10 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not be under `/run/agenix` or `/run/agenix.d` (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
     assert lib.assertMsg (!manageDir || isOwnedRuntimeDir dirStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a plain subdirectory name under `/run/secret-manager/` matching `[A-Za-z0-9][A-Za-z0-9._-]*` (refusing `${dirStr}`)";
-    assert lib.assertMsg (!manageDir || (nonEmptyStr owner && nonEmptyStr group && nonEmptyStr dirGroup))
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires non-empty string `owner`, `group`, and `dirGroup`";
+    assert lib.assertMsg validSecretName
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): `secretName` must match [A-Za-z0-9._-]+, be at most 255 bytes, and not be `.` or `..`";
+    assert lib.assertMsg (validAccountId owner && validAccountId group && validAccountId dirGroup)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): `owner`, `group`, and `dirGroup` must be strings matching [A-Za-z0-9._-]+";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validDirMode effectiveDirMode)
@@ -706,7 +713,7 @@
     runtimePath = "\${CREDENTIALS_DIRECTORY}/${name}";
   in
     assert lib.assertMsg validName
-    "secret-manager.lib.mkCredentialBinding: credential name `${toString name}` must match [A-Za-z0-9._-]+";
+    "secret-manager.lib.mkCredentialBinding: credential name must match [A-Za-z0-9._-]+, be at most 255 bytes, and not be `.` or `..`";
     assert lib.assertMsg validPath
     "secret-manager.lib.mkCredentialBinding: path `${pathStr}` must be an absolute runtime path (not in ${builtins.storeDir})"; {
       inherit name loadCredential unitPath runtimePath;

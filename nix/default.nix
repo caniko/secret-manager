@@ -452,6 +452,27 @@ nix-manager-core.lib.mkManagerOutputs {
         "/run/secret-manager/demo/token\"quoted\""
         "/run/secret-manager/demo/token'quoted'"
       ];
+      rejectsRuntimeSecret = overrides:
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile ({
+            name = "bad-runtime-secret";
+            path = "/run/secret-manager/demo/token";
+            source = "age/secrets/bad.age";
+            dirGroup = "root";
+          }
+          // overrides))).success;
+      shellActiveAccountsBlocked =
+        builtins.all (field: rejectsRuntimeSecret {${field} = "$USER";}) ["owner" "group" "dirGroup"];
+      unsafeSecretNamesBlocked = builtins.all (secretName: rejectsRuntimeSecret {inherit secretName;}) [
+        "token$USER"
+        "token`id`"
+        "token\"quoted\""
+        "token;id"
+        "token/path"
+        ""
+        "."
+        ".."
+        (lib.concatStrings (lib.replicate 256 "a"))
+      ];
       sharedRootBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-root";
@@ -683,6 +704,8 @@ nix-manager-core.lib.mkManagerOutputs {
       };
       assert nonCanonicalPathBlocked;
       assert shellActivePathsBlocked;
+      assert shellActiveAccountsBlocked;
+      assert unsafeSecretNamesBlocked;
       assert sharedRootBlocked;
       assert groupWritableDirBlocked;
       assert worldWritableDirBlocked;

@@ -14,6 +14,7 @@ use crate::io::{
 use crate::render::{
     GeneratorSpec, RenderLayout, RenderedModule, TargetSpec, camel,
     default_forgejo_ssh_key_age_name, nix_string, render_modules_with_layout,
+    validate_relative_module_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -93,7 +94,6 @@ pub fn run_plan(args: &CommonSourceArgs, plan: AddPlan, env: &dyn StoreEnv) -> R
     if let SourceKind::Rbw { source, rotate } = &plan.source {
         return run_rbw_plan(&repo_root, args, &plan, &modules, (source, *rotate), env);
     }
-    validate_module_destinations(&repo_root, &modules)?;
     write_modules(&repo_root, &modules)?;
     if !modules.is_empty() {
         stage_modules_for_generate(&repo_root, &modules, args.no_stage)?;
@@ -478,6 +478,7 @@ pub fn run_forgejo_ssh_key_plan_with_env(
     .next()
     .ok_or_else(|| anyhow!("internal error: forgejo ssh-key plan rendered no module"))?;
 
+    validate_module_containment(&repo_root, std::slice::from_ref(&module))?;
     let module_path = repo_root.join(&module.path);
     let default_nix = repo_root.join(&module.default_nix);
     let secret_path = repo_root.join(&module.secret_path);
@@ -486,7 +487,7 @@ pub fn run_forgejo_ssh_key_plan_with_env(
     if module_existed {
         let existing = fs::read_to_string(&module_path)?;
         validate_existing_forgejo_ssh_key_module(&existing, plan, category, &layout)?;
-        write_forgejo_ssh_key_module(&repo_root, &module, &module.body, false)?;
+        write_module(&repo_root, &module, false)?;
     } else {
         if secret_path.exists() {
             bail!(
@@ -496,7 +497,7 @@ pub fn run_forgejo_ssh_key_plan_with_env(
             );
         }
         validate_module_destinations(&repo_root, std::slice::from_ref(&module))?;
-        write_forgejo_ssh_key_module(&repo_root, &module, &module.body, true)?;
+        write_module(&repo_root, &module, true)?;
     }
 
     if !module_existed || plan.rotate {
@@ -522,6 +523,7 @@ pub fn run_forgejo_ssh_key_plan_with_env(
         &pubkey,
         &layout.comment_owner,
     )?;
+    validate_module_containment(&repo_root, std::slice::from_ref(&module))?;
     fs::write(&module_path, body)?;
 
     let sidecar = crate::meta::sidecar_path(&secret_path);
@@ -573,17 +575,12 @@ fn validate_existing_forgejo_ssh_key_module(
     Ok(())
 }
 
-fn write_forgejo_ssh_key_module(
-    repo_root: &Path,
-    module: &RenderedModule,
-    body: &str,
-    splice: bool,
-) -> Result<()> {
+fn write_module(repo_root: &Path, module: &RenderedModule, splice: bool) -> Result<()> {
     let path = repo_root.join(&module.path);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, body)?;
+    fs::write(&path, &module.body)?;
     eprintln!("wrote {}", display_rel(repo_root, &path));
 
     if splice {
@@ -644,6 +641,7 @@ fn stage_paths(repo_root: &Path, paths: &[PathBuf], no_stage: bool) -> Result<()
 }
 
 fn validate_module_destinations(repo_root: &Path, modules: &[RenderedModule]) -> Result<()> {
+    validate_module_containment(repo_root, modules)?;
     for module in modules {
         let path = repo_root.join(&module.path);
         if path.exists() {
@@ -670,6 +668,36 @@ fn validate_module_destinations(repo_root: &Path, modules: &[RenderedModule]) ->
                 )
             })?;
         crate::io::spliced_import(&fs::read_to_string(&default_nix)?, &default_nix, slug)?;
+    }
+    Ok(())
+}
+
+fn validate_module_containment(repo_root: &Path, modules: &[RenderedModule]) -> Result<()> {
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let root = fs::canonicalize(repo_root)?;
+    for rel in modules.iter().flat_map(|m| [&m.path, &m.default_nix]) {
+        validate_relative_module_path(rel)?;
+        let mut path = root.clone();
+        for component in rel.components() {
+            path.push(component);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("inspecting {}", path.display()));
+                }
+            }
+            path =
+                fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
+            if !path.starts_with(&root) {
+                bail!(
+                    "module path {} resolves outside the checkout",
+                    rel.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -730,27 +758,9 @@ pub(crate) fn prepare_secret_sources(
 }
 
 fn write_modules(repo_root: &Path, modules: &[RenderedModule]) -> Result<()> {
+    validate_module_destinations(repo_root, modules)?;
     for module in modules {
-        let path = repo_root.join(&module.path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, &module.body)?;
-        eprintln!("wrote {}", display_rel(repo_root, &path));
-
-        let default_nix = repo_root.join(&module.default_nix);
-        let slug = module
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                anyhow!(
-                    "generated module path has no UTF-8 stem: {}",
-                    module.path.display()
-                )
-            })?;
-        splice_import(&default_nix, slug)?;
-        eprintln!("updated {}", display_rel(repo_root, &default_nix));
+        write_module(repo_root, module, true)?;
     }
     Ok(())
 }
@@ -1228,6 +1238,63 @@ fn print_generated_summary(
 mod tests {
     use super::*;
     use crate::render::Stack;
+
+    #[test]
+    fn custom_module_layout_cannot_write_outside_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        let sibling = temp.path().join("sibling");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let outside_default = sibling.join("default.nix");
+        let original = "{\n  imports = [ ];\n}\n";
+        fs::write(&outside_default, original).unwrap();
+        std::os::unix::fs::symlink(&sibling, root.join("redirect")).unwrap();
+        fs::create_dir(root.join("leaf")).unwrap();
+        std::os::unix::fs::symlink(&outside_default, root.join("leaf/default.nix")).unwrap();
+
+        let target = TargetSpec::SharedHome(crate::render::SharedHomeTarget {
+            slug: "token".into(),
+            age_name: "token".into(),
+            env_vars: Vec::new(),
+        });
+        for (module_dir, render_ok) in [
+            (sibling.to_str().unwrap(), false),
+            ("../sibling", false),
+            ("", false),
+            ("redirect", true),
+            ("redirect/missing", true),
+            ("leaf", true),
+        ] {
+            let layout = RenderLayout {
+                shared_home_module_dir: module_dir.into(),
+                ..RenderLayout::generic()
+            };
+            let rendered = render_modules_with_layout(
+                Path::new("age"),
+                std::slice::from_ref(&target),
+                None,
+                None,
+                &layout,
+            );
+            let err = if render_ok {
+                write_modules(&root, &rendered.unwrap()).unwrap_err()
+            } else {
+                rendered.unwrap_err()
+            };
+            assert!(
+                err.to_string().contains(if render_ok {
+                    "outside the checkout"
+                } else {
+                    "checkout-relative module path"
+                }),
+                "{module_dir}: {err}"
+            );
+            assert_eq!(fs::read_to_string(&outside_default).unwrap(), original);
+            assert_eq!(fs::read_dir(&sibling).unwrap().count(), 1);
+            assert!(!root.join("leaf/token.nix").exists());
+        }
+    }
 
     #[test]
     fn existing_generated_secret_source_refuses_overwrite() {

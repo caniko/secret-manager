@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Historical default Nix binding the generated modules call `mkSecret`
 /// through. Kept for backwards compatibility; prefer configuring
@@ -69,6 +69,20 @@ impl Default for RenderLayout {
     fn default() -> Self {
         Self::legacy()
     }
+}
+
+pub(crate) fn validate_relative_module_path(path: &Path) -> anyhow::Result<()> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        anyhow::bail!(
+            "expected a non-empty checkout-relative module path without `..`, got {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,15 +224,17 @@ impl TargetSpec {
     }
 
     pub fn module_path_in(&self, layout: &RenderLayout) -> PathBuf {
+        layout.module_dir_for(self).join(self.module_file_name())
+    }
+
+    fn module_file_name(&self) -> String {
         let slug = match self {
             TargetSpec::Home(t) => &t.slug,
             TargetSpec::SharedHome(t) => &t.slug,
             TargetSpec::System(t) => &t.slug,
             TargetSpec::Forgejo(t) => &t.slug,
         };
-        layout
-            .module_dir_for(self)
-            .join(format!("{}.nix", slug.replace('-', "_")))
+        format!("{}.nix", slug.replace('-', "_"))
     }
 
     pub fn default_nix(&self) -> PathBuf {
@@ -264,10 +280,12 @@ pub fn render_modules_with_layout(
     targets
         .iter()
         .map(|target| {
+            let module_dir = layout.module_dir_for(target);
+            validate_relative_module_path(&module_dir)?;
             Ok(RenderedModule {
-                path: target.module_path_in(layout),
+                path: module_dir.join(target.module_file_name()),
                 body: render_body_with_layout(target, generator, category, layout),
-                default_nix: target.default_nix_in(layout),
+                default_nix: module_dir.join("default.nix"),
                 secret_path: target.secret_path_for(host_dir, category)?,
                 stack: target.stack(),
             })
