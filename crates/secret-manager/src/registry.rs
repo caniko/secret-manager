@@ -522,6 +522,9 @@ fn update_and_validate_pkl_registry(
     // does not enforce official Pkl's nominal module identity across property
     // type annotations and initializers.
     let has_inheritance = prefixes.iter().any(|c| c.prefix.is_empty());
+    if let Some(inherited) = prefixes.iter().find(|c| c.prefix.is_empty()) {
+        verify_inherited_scopes_chain(parent, &inherited.uri, path)?;
+    }
     let schema_prefixes: Vec<(String, &CandidatePrefix)> = prefixes
         .iter()
         .filter(|c| module_may_define_classes(parent, c))
@@ -636,6 +639,419 @@ fn canonical_module_id(parent: &Path, uri: &str) -> String {
         .unwrap_or_else(|_| uri.to_string())
 }
 
+/// Verify that an `amends`/`extends` inheritance chain resolves locally to a
+/// base module defining `SecretRegistry`'s classes (`EnvRegistry`,
+/// `EncryptedSecret`, `Source`, `RunnerFileEnvTarget`) and that no module in
+/// the chain narrows `scopes` to an incompatible type (such as
+/// `Mapping<String, Source>`).
+fn verify_inherited_scopes_chain(
+    start_dir: &Path,
+    initial_uri: &str,
+    origin_path: &Path,
+) -> Result<()> {
+    let mut visited: Vec<PathBuf> = Vec::new();
+    let mut cur_dir = start_dir.to_path_buf();
+    let mut cur_uri = initial_uri.to_string();
+    let mut found_compatible_scopes_decl = false;
+
+    for _ in 0..8 {
+        let next_path = if let Some(file_path) = cur_uri.strip_prefix("file://") {
+            PathBuf::from(file_path)
+        } else if cur_uri.contains("://") {
+            bail!(
+                "cannot verify inherited `scopes` type across remote Pkl URI `{cur_uri}` in {}; edit the registry manually",
+                origin_path.display()
+            );
+        } else {
+            cur_dir.join(&cur_uri)
+        };
+        let canonical = fs::canonicalize(&next_path).with_context(|| {
+            format!(
+                "resolving inherited Pkl module `{cur_uri}` for {}",
+                origin_path.display()
+            )
+        })?;
+        if visited.contains(&canonical) {
+            bail!(
+                "cyclic Pkl inheritance involving {} for {}; edit the registry manually",
+                canonical.display(),
+                origin_path.display()
+            );
+        }
+        visited.push(canonical.clone());
+
+        let src = fs::read_to_string(&canonical).with_context(|| {
+            format!(
+                "reading inherited Pkl module {} for {}",
+                canonical.display(),
+                origin_path.display()
+            )
+        })?;
+        let cleaned = strip_pkl_comments_permissive(&src, &canonical)?;
+        if contains_pkl_keyword(&cleaned, &["typealias"]) {
+            bail!(
+                "unsupported `typealias` in inherited Pkl module {} (referenced by {}); edit the registry manually",
+                canonical.display(),
+                origin_path.display()
+            );
+        }
+        if let Some(span) = find_top_level_scopes_span_lenient(&cleaned, &canonical)? {
+            if !span.is_compatible_with_prefix("") {
+                bail!(
+                    "incompatible inherited `scopes` type in {} (referenced by {}); edit the registry manually",
+                    canonical.display(),
+                    origin_path.display()
+                );
+            }
+            if span.type_annotation.is_some() {
+                found_compatible_scopes_decl = true;
+            }
+        }
+
+        if let Some(parent_uri) = find_plain_inheritance_uri(&cleaned, &canonical)? {
+            cur_dir = canonical
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            cur_uri = parent_uri;
+            continue;
+        }
+
+        // Reached root of the inheritance chain: verify it defines the
+        // SecretRegistry schema classes and a compatible `scopes` property.
+        let required_classes = [
+            "EnvRegistry",
+            "EncryptedSecret",
+            "Source",
+            "RunnerFileEnvTarget",
+        ];
+        if !found_compatible_scopes_decl
+            || !required_classes
+                .iter()
+                .all(|cls| has_pkl_class_decl(&cleaned, cls))
+        {
+            bail!(
+                "inherited base module {} does not declare SecretRegistry `scopes` and schema classes for {}; edit the registry manually",
+                canonical.display(),
+                origin_path.display()
+            );
+        }
+        return Ok(());
+    }
+
+    bail!(
+        "Pkl inheritance chain exceeds supported depth for {}; edit the registry manually",
+        origin_path.display()
+    )
+}
+
+/// Skip a Pkl string literal (`"..."`, `"""..."""`, `#+"..."#+`, or
+/// `#+"""..."""#+`) in read-only schema/parent files (such as
+/// `SecretRegistry.pkl`, which uses a raw regex literal in `RotationCatalogue`).
+fn skip_any_pkl_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut hashes = 0usize;
+    while start + hashes < bytes.len() && bytes[start + hashes] == b'#' {
+        hashes += 1;
+    }
+    let quote_pos = start + hashes;
+    if quote_pos >= bytes.len() || bytes[quote_pos] != b'"' {
+        return None;
+    }
+    let triple =
+        quote_pos + 2 < bytes.len() && bytes[quote_pos + 1] == b'"' && bytes[quote_pos + 2] == b'"';
+    let mut i = quote_pos + if triple { 3 } else { 1 };
+    while i < bytes.len() {
+        if hashes == 0 && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if triple {
+            if i + 2 + hashes < bytes.len()
+                && bytes[i] == b'"'
+                && bytes[i + 1] == b'"'
+                && bytes[i + 2] == b'"'
+                && (0..hashes).all(|k| bytes[i + 3 + k] == b'#')
+            {
+                return Some(i + 3 + hashes);
+            }
+        } else if bytes[i] == b'"'
+            && i + hashes < bytes.len()
+            && (0..hashes).all(|k| bytes[i + 1 + k] == b'#')
+        {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Strip comments from a read-only inherited schema/parent module while
+/// preserving string literals (including raw regexes in `SecretRegistry.pkl`).
+fn strip_pkl_comments_permissive(src: &str, path: &Path) -> Result<String> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_any_pkl_string_end(bytes, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let Some(end) = skip_pkl_block_comment(bytes, i) else {
+                bail!(
+                    "unterminated Pkl block comment in {}; edit the registry manually",
+                    path.display()
+                );
+            };
+            i = end;
+            out.push(' ');
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn find_plain_inheritance_uri(cleaned: &str, path: &Path) -> Result<Option<String>> {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut found: Option<String> = None;
+    while i < bytes.len() {
+        if let Some(end) = skip_any_pkl_string_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
+        if depth == 0 && at_word_start {
+            let rest = &cleaned[i..];
+            let kw = if rest.starts_with("amends")
+                && is_ident_boundary_byte(bytes.get(i + "amends".len()))
+            {
+                Some("amends")
+            } else if rest.starts_with("extends")
+                && is_ident_boundary_byte(bytes.get(i + "extends".len()))
+            {
+                Some("extends")
+            } else {
+                None
+            };
+            if let Some(kw) = kw {
+                let mut j = i + kw.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let (uri, next_j) = parse_plain_pkl_uri(cleaned, j, kw, path)?;
+                if found.is_some() {
+                    bail!(
+                        "multiple Pkl `amends`/`extends` headers in {}; edit the registry manually",
+                        path.display()
+                    );
+                }
+                found = Some(uri.to_string());
+                i = next_j;
+                continue;
+            }
+        }
+        let ch = cleaned[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    Ok(found)
+}
+
+fn has_pkl_class_decl(cleaned: &str, class_name: &str) -> bool {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_any_pkl_string_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
+        if depth == 0
+            && at_word_start
+            && cleaned[i..].starts_with("class")
+            && is_ident_boundary_byte(bytes.get(i + "class".len()))
+        {
+            let mut j = i + "class".len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if cleaned[j..].starts_with(class_name)
+                && is_ident_boundary_byte(bytes.get(j + class_name.len()))
+            {
+                return true;
+            }
+        }
+        let ch = cleaned[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+/// Find a top-level `scopes` declaration (with optional `: <Type>` and/or
+/// `= new Mapping<...> { ... }`) in a comment-stripped parent module, even
+/// when declared without an initializer (`scopes: Mapping<String, Source>`).
+fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Option<ScopesSpan>> {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut line_start = true;
+    while i < bytes.len() {
+        if let Some(end) = skip_any_pkl_string_end(bytes, i) {
+            i = end;
+            line_start = false;
+            continue;
+        }
+        if depth == 0 && line_start {
+            if bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' || bytes[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            for modifier in ["fixed", "hidden", "abstract", "external", "local"] {
+                if cleaned[i..].starts_with(modifier)
+                    && bytes
+                        .get(i + modifier.len())
+                        .is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    i += modifier.len();
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            if cleaned[i..].starts_with("scopes")
+                && bytes
+                    .get(i + "scopes".len())
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'{'))
+            {
+                let mut j = i + "scopes".len();
+                let mut colon_pos = None;
+                let mut equals_pos = None;
+                while j < bytes.len() {
+                    if let Some(end) = skip_any_pkl_string_end(bytes, j) {
+                        j = end;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b':' if colon_pos.is_none() && equals_pos.is_none() => colon_pos = Some(j),
+                        b'=' if equals_pos.is_none() => equals_pos = Some(j),
+                        b'{' => {
+                            let type_annotation = colon_pos.map(|c| {
+                                cleaned[c + 1..equals_pos.unwrap_or(j)].trim().to_string()
+                            });
+                            let rhs_mapping_type = match equals_pos {
+                                Some(eq) => {
+                                    match classify_scopes_rhs_header(&cleaned[eq + 1..j], path) {
+                                        ScopesRhsKind::BareNew => None,
+                                        ScopesRhsKind::TypedOrSuper(ty) => ty,
+                                        ScopesRhsKind::Unsupported => bail!(
+                                            "unsupported inherited `scopes` expression in {}; edit the registry manually",
+                                            path.display()
+                                        ),
+                                    }
+                                }
+                                None => None,
+                            };
+                            return Ok(Some(ScopesSpan {
+                                open_brace: j,
+                                close_end: j,
+                                is_amendment_block: equals_pos.is_none(),
+                                needs_mapping_type: false,
+                                type_annotation,
+                                rhs_mapping_type,
+                            }));
+                        }
+                        b'\n' | b'\r' | b';' => {
+                            // Type-only declaration without initializer, e.g.
+                            // `scopes: Mapping<String, Source>`.
+                            if let Some(c) = colon_pos
+                                && equals_pos.is_none()
+                            {
+                                let type_annotation = Some(cleaned[c + 1..j].trim().to_string());
+                                return Ok(Some(ScopesSpan {
+                                    open_brace: j,
+                                    close_end: j,
+                                    is_amendment_block: false,
+                                    needs_mapping_type: false,
+                                    type_annotation,
+                                    rhs_mapping_type: None,
+                                }));
+                            }
+                            if equals_pos.is_some() {
+                                bail!(
+                                    "unsupported inherited `scopes` expression in {}; edit the registry manually",
+                                    path.display()
+                                );
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(c) = colon_pos
+                    && equals_pos.is_none()
+                {
+                    let type_annotation = Some(cleaned[c + 1..].trim().to_string());
+                    return Ok(Some(ScopesSpan {
+                        open_brace: bytes.len(),
+                        close_end: bytes.len(),
+                        is_amendment_block: false,
+                        needs_mapping_type: false,
+                        type_annotation,
+                        rhs_mapping_type: None,
+                    }));
+                }
+            }
+            line_start = false;
+        }
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'\n' | b'\r' => line_start = true,
+            b';' if depth == 0 => line_start = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 /// Return true if the candidate module may define or re-export Pkl classes
 /// (including empty classes like `class EnvRegistry {}`, older schema versions
 /// without `runnerFileEnv`, or remote URIs). Only returns false when the target
@@ -665,8 +1081,8 @@ fn contains_pkl_keyword(stripped: &str, keywords: &[&str]) -> bool {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'"' {
-            i = skip_plain_pkl_string(bytes, i);
+        if let Some(end) = skip_any_pkl_string_end(bytes, i) {
+            i = end;
             continue;
         }
         let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
@@ -2240,6 +2656,47 @@ mod tests {
             "wrong-value-type.pkl: unexpected err: {err:#}"
         );
         assert_eq!(fs::read_to_string(&wrong_ty_reg).unwrap(), wrong_ty_src);
+
+        // Inherited `scopes` type narrowing (e.g. parent declares `Mapping<String, Source>`)
+        // or missing schema classes in parent must refuse cleanly without modifying the child.
+        fs::write(
+            two_dir.join("ParentBadScopes.pkl"),
+            "amends \"SecretRegistry.pkl\"\nscopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentMissingClasses.pkl"),
+            "class EnvRegistry {}\nscopes: Mapping<String, EnvRegistry> = new {}\n",
+        )
+        .unwrap();
+        for (name, src) in [
+            (
+                "child-bad-inherited-scopes.pkl",
+                "amends \"ParentBadScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-missing-parent-classes.pkl",
+                "amends \"ParentMissingClasses.pkl\"\nscopes = new Mapping {}\n",
+            ),
+        ] {
+            let reg = two_dir.join(name);
+            fs::write(&reg, src).unwrap();
+            let err = RunnerEnvAddArgs {
+                registry: reg.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/demo.age".to_string(),
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("team".to_string()),
+                instances: vec!["runnerA".to_string()],
+            }
+            .run()
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("inherited"),
+                "{name}: unexpected err: {err:#}"
+            );
+            assert_eq!(fs::read_to_string(&reg).unwrap(), src);
+        }
 
         // Unsupported Pkl syntax (local class/typealias, raw strings, backtick aliases,
         // `import*`, interpolations, CR shebangs) must refuse without modifying the file.
