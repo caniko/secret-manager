@@ -737,46 +737,34 @@ fn splice_scopes_amendment(
     out
 }
 
-/// Advance past a Pkl nested block comment starting at `/*`, returning the byte
-/// offset immediately after its matching `*/` or `None` if unterminated.
+/// Advance past a Pkl block comment starting at `/*` (Pkl block comments are
+/// non-nested and close at the first `*/`), returning the byte offset
+/// immediately after `*/` or `None` if unterminated.
 fn skip_pkl_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 2;
-    let mut nesting: usize = 1;
     while i + 1 < bytes.len() {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            nesting += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            nesting -= 1;
-            i += 2;
-            if nesting == 0 {
-                return Some(i);
-            }
-        } else {
-            i += 1;
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return Some(i + 2);
         }
+        i += 1;
     }
     None
 }
 
-/// Strip Pkl `//` line comments and nested `/* ... */` block comments under the
-/// strict-refusal grammar: only plain single-line interpolation-free `"..."`
-/// string literals are allowed; backtick identifiers, raw strings (`#+"..."#+`),
-/// triple-quoted strings (`"""..."""`), string interpolations (`\(`), and
-/// unterminated strings or block comments are refused before rewriting.
+/// Strip Pkl `//` line comments (terminated by LF or CR) and non-nested
+/// `/* ... */` block comments under the strict-refusal grammar: only plain
+/// single-line interpolation-free `"..."` string literals are allowed;
+/// shebangs/raw strings (`#`), backtick identifiers, triple-quoted strings
+/// (`"""..."""`), string interpolations (`\(`), and unterminated strings or
+/// block comments are refused before rewriting.
 fn strip_pkl_comments_strict(src: &str, path: &Path) -> Result<String> {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
-    if bytes.starts_with(b"#!") {
-        while i < bytes.len() && bytes[i] != b'\n' {
-            i += 1;
-        }
-    }
     while i < bytes.len() {
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             out.push(' ');
@@ -909,15 +897,15 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     let mut last_scopes_close: Option<usize> = None;
 
     while i < bytes.len() {
-        // Skip line comments.
+        // Skip line comments (terminated by LF or CR).
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
         }
-        // Skip nested block comments.
+        // Skip non-nested block comments.
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             let Some(end) = skip_pkl_block_comment(bytes, i) else {
                 bail!(
@@ -1023,7 +1011,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                     in_scopes = false;
                 }
             }
-            b'\n' => {
+            b'\n' | b'\r' => {
                 line_start = true;
             }
             _ => {}
@@ -2081,6 +2069,18 @@ mod tests {
                  typealias Scope = Registry.EnvRegistry\n\
                  scopes: Mapping<String, Scope> = new Mapping<String, Other.EnvRegistry> {}\n",
             ),
+            (
+                "cr-line-comment.pkl",
+                "// comment\rimport \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "non-nested-comment-two-schemas.pkl",
+                "/* /* */ import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
         ] {
             let reg = two_dir.join(name);
             fs::write(&reg, src).unwrap();
@@ -2132,6 +2132,20 @@ mod tests {
                 "interp-comment.pkl",
                 r#"amends "SecretRegistry.pkl"
 local note = "\(/* ) */ import("SecretRegistry.pkl").toString())"
+"#,
+            ),
+            (
+                "cr-shebang.pkl",
+                "#!/usr/bin/env pkl\rmodule `data`import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "non-nested-block-comment.pkl",
+                r#"/* /* */ import "OtherSchema.pkl" as Other
+import "SecretRegistry.pkl" as Registry
+local note = "\(import("OtherSchema.pkl"))"
+scopes: Mapping<String, Other.EnvRegistry> = new {}
 "#,
             ),
         ] {
