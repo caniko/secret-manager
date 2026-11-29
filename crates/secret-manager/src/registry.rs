@@ -892,7 +892,7 @@ fn has_local_or_abstract_modifier_before(cleaned: &str, class_pos: usize) -> boo
         while k > 0 && !is_ident_boundary_byte(bytes.get(k - 1)) {
             k -= 1;
         }
-        if k == end || (k > 0 && matches!(bytes[k - 1], b'.' | b'`')) {
+        if k == end {
             return false;
         }
         match &cleaned[k..end] {
@@ -910,6 +910,16 @@ fn has_pkl_class_decl(cleaned: &str, class_name: &str) -> bool {
     while i < bytes.len() {
         if let Some(end) = skip_any_pkl_string_end(bytes, i) {
             i = end;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
             continue;
         }
         if bytes[i] == b'{' {
@@ -2737,6 +2747,24 @@ mod tests {
             "local class RunnerFileEnvTarget",
         );
         fs::write(two_dir.join("ParentLocalClass.pkl"), local_class_schema).unwrap();
+        let backtick_local_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local `marker` = \"ok\"\nlocal previous = `marker`local class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentBacktickLocalClass.pkl"),
+            backtick_local_class_schema,
+        )
+        .unwrap();
+        let backtick_abstract_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local `marker` = \"ok\"\nlocal previous = `marker`abstract class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentBacktickAbstractClass.pkl"),
+            backtick_abstract_class_schema,
+        )
+        .unwrap();
         // A preceding `$local` identifier must not be mistaken for a `local` modifier
         // on the following public `class RunnerFileEnvTarget`.
         let dollar_local_schema = fs::read_to_string(&schema).unwrap().replace(
@@ -2777,6 +2805,14 @@ mod tests {
             (
                 "child-local-parent-class.pkl",
                 "amends \"ParentLocalClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-local-class.pkl",
+                "amends \"ParentBacktickLocalClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-abstract-class.pkl",
+                "amends \"ParentBacktickAbstractClass.pkl\"\nscopes = new Mapping {}\n",
             ),
         ] {
             let reg = two_dir.join(name);
