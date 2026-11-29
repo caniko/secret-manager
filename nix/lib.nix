@@ -469,7 +469,16 @@
     // optionalStack "system" system
     // optionalStack "forgejo" forgejo;
 
-  sharedSystemDirs = ["/" "/run" "/etc" "/var" "/tmp" "/var/lib"];
+  reservedRuntimeDirs = [
+    "/run/agenix"
+    "/run/agenix.d"
+    "/run/credentials"
+    "/run/current-system"
+    "/run/keys"
+    "/run/systemd"
+    "/run/user"
+    "/run/wrappers"
+  ];
 
   # Require an absolute, non-root, canonical path with no empty, `.`, or `..`
   # segments so callers cannot bypass directory guards with paths like `/run/.`.
@@ -480,6 +489,10 @@
     && !(lib.hasInfix "//" p)
     && !(builtins.any (seg: seg == "." || seg == "..") (lib.splitString "/" p));
 
+  isDedicatedRuntimeDir = dir:
+    lib.hasPrefix "/run/" dir
+    && !(builtins.any (reserved: dir == reserved || lib.hasPrefix "${reserved}/" dir) reservedRuntimeDirs);
+
   # Generic private runtime secret-file helper for Paradigm 2 owned flakes.
   #
   # Declares `age.secrets.${secretName}` with `path` and `symlink = false` so
@@ -487,15 +500,16 @@
   # `path` on every boot, switch, and rotation (both classic activation and
   # sysusers modes), without world-readable `0444` runner defaults.
   #
-  # Managing a dedicated parent directory via tmpfiles is opt-in
-  # (`manageDir ? false`) so existing shared directories like `/run` are never
-  # re-permissioned. Because `agenix` installs and `chown`s the secret as
-  # `root`, managed parent directories are always owned by `root` and reject
-  # group/world-writable modes; service traversal is granted separately via
-  # `dirGroup` (defaults to `group`, default mode `0710` for a non-root group
-  # and `0700` for `root`). When `manageDir = false`, callers must uphold the
-  # same invariant on any caller-managed parent directory: keep it owned by
-  # `root` and non-writable by the unprivileged service user.
+  # Managing a dedicated parent directory under `/run/` via tmpfiles is opt-in
+  # (`manageDir ? false`) and always derives the parent from `path` so shared
+  # or non-runtime directories (such as `/run`, `/home`, or `/run/systemd`)
+  # can never be re-permissioned. Because `agenix` installs and `chown`s the
+  # secret as `root`, managed parent directories are always owned by `root`
+  # and reject group/world-writable modes; service traversal is granted
+  # separately via `dirGroup` (defaults to `group`, default mode `0710` for a
+  # non-root group and `0700` for `root`). When `manageDir = false`, callers
+  # must uphold the same invariant on any caller-managed parent directory:
+  # keep it owned by `root` and non-writable by the unprivileged service user.
   mkRuntimeSecretFile = {
     name,
     path,
@@ -512,12 +526,11 @@
     mode ? "0400",
     dirGroup ? group,
     dirMode ? null,
-    dir ? builtins.dirOf path,
     tmpfilesName ? "10-secret-manager-${name}",
     manageDir ? false,
   }: let
     pathStr = toString path;
-    dirStr = toString dir;
+    dirStr = builtins.dirOf pathStr;
     isRoot = x: x == "root" || x == "0";
     effectiveDirMode =
       if dirMode != null
@@ -569,10 +582,8 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
     assert lib.assertMsg (!(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
-    assert lib.assertMsg (isCanonicalAbsPath dirStr)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): dir `${dirStr}` must be a canonical absolute non-root path";
-    assert lib.assertMsg (!manageDir || !(builtins.elem dirStr sharedSystemDirs))
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true refuses shared system directory `${dirStr}`";
+    assert lib.assertMsg (!manageDir || isDedicatedRuntimeDir dirStr)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a dedicated subdirectory under `/run/` (refusing `${dirStr}`)";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validDirMode effectiveDirMode)

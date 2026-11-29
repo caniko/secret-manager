@@ -470,6 +470,20 @@ nix-manager-core.lib.mkManagerOutputs {
           owner = "app";
           manageDir = true;
         })).success;
+      nonRuntimeManagedDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-home";
+          path = "/home/app/token";
+          source = "age/secrets/bad.age";
+          manageDir = true;
+        })).success;
+      reservedRuntimeManagedDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-systemd";
+          path = "/run/systemd/token";
+          source = "age/secrets/bad.age";
+          manageDir = true;
+        })).success;
     in
       assert evaluated.age.secrets.custom-string-gen.generator
       == {
@@ -528,6 +542,8 @@ nix-manager-core.lib.mkManagerOutputs {
       assert groupWritableDirBlocked;
       assert worldWritableDirBlocked;
       assert untraversableOwnerBlocked;
+      assert nonRuntimeManagedDirBlocked;
+      assert reservedRuntimeManagedDirBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

@@ -129,17 +129,27 @@ impl ImportTokenArgs {
     }
 }
 
-fn read_token(reader: impl Read, raw: bool) -> Result<Zeroizing<Vec<u8>>> {
-    let mut buf = Zeroizing::new(Vec::new());
-    reader
-        .take((MAX_TOKEN_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .context("reading token from stdin")?;
-    ensure!(
-        buf.len() <= MAX_TOKEN_BYTES,
-        "stdin token exceeds {} KiB limit; nothing was stored",
-        MAX_TOKEN_BYTES / 1024
-    );
+fn read_token(mut reader: impl Read, raw: bool) -> Result<Zeroizing<Vec<u8>>> {
+    // Reserve the full bounded capacity upfront so Vec growth never copies
+    // plaintext into a new allocation leaving old allocations unzeroized.
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_TOKEN_BYTES + 1));
+    let mut chunk = Zeroizing::new([0u8; 8192]);
+    loop {
+        let limit = chunk.len().min((MAX_TOKEN_BYTES + 1) - buf.len());
+        match reader.read(&mut chunk[..limit]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                ensure!(
+                    buf.len() <= MAX_TOKEN_BYTES,
+                    "stdin token exceeds {} KiB limit; nothing was stored",
+                    MAX_TOKEN_BYTES / 1024
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("reading token from stdin"),
+        }
+    }
     if !raw && buf.ends_with(b"\n") {
         buf.pop();
         if buf.ends_with(b"\r") {

@@ -863,22 +863,6 @@ fn validate_ed25519_pubkey(pubkey: &str) -> Result<String> {
     Ok(trimmed)
 }
 
-#[cfg(test)]
-pub(crate) fn upsert_forgejo_pubkey_comment(
-    body: &str,
-    credential_name: &str,
-    pubkey_var: &str,
-    pubkey: &str,
-) -> Result<String> {
-    upsert_forgejo_pubkey_comment_for(
-        body,
-        credential_name,
-        pubkey_var,
-        pubkey,
-        &RenderLayout::default().comment_owner,
-    )
-}
-
 pub(crate) fn upsert_forgejo_pubkey_comment_for(
     body: &str,
     credential_name: &str,
@@ -1277,18 +1261,20 @@ mod tests {
     #[test]
     fn forgejo_pubkey_comment_upsert_replaces_existing_block() {
         let body = "{\n  imports = [\n    ./old.nix\n  ];\n}\n";
-        let once = upsert_forgejo_pubkey_comment(
+        let once = upsert_forgejo_pubkey_comment_for(
             body,
             "AUR_SSH_KEY",
             "aurSshPublicKey",
             "ssh-ed25519 AAAA first",
+            "canix",
         )
         .unwrap();
-        let twice = upsert_forgejo_pubkey_comment(
+        let twice = upsert_forgejo_pubkey_comment_for(
             &once,
             "AUR_SSH_KEY",
             "aurSshPublicKey",
             "ssh-ed25519 BBBB second",
+            "canix",
         )
         .unwrap();
         assert!(twice.contains(

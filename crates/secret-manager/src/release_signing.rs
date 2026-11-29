@@ -44,20 +44,23 @@ pub const PENDING_ACTION: &str = "Commit each printed public key as keys/minisig
 /// onboarding reports and recovery hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliGuidance {
-    /// Command prefix for release-signing onboarding (e.g. `"secret-manager release-signing onboard"`).
-    pub onboard_command: String,
-    /// Command prefix for syncing secrets (e.g. `"secret-manager sync"`).
-    pub sync_command: String,
+    /// Optional command prefix for release-signing onboarding (e.g.
+    /// `"canix secret release-signing onboard"`). When `None`, recovery hints
+    /// use command-free prose rather than referencing a nonexistent subcommand.
+    pub onboard_command: Option<String>,
+    /// Optional command prefix for syncing secrets (e.g. `"secret-manager sync"`).
+    /// When `None`, keep-action notes use command-free prose.
+    pub sync_command: Option<String>,
     /// Operator follow-up text placed in [`OnboardReport::pending_operator_action`].
     pub pending_action: String,
 }
 
 impl CliGuidance {
-    /// Generic standalone CLI guidance without consumer-specific command names.
+    /// Generic standalone guidance without consumer-specific command names.
     pub fn generic() -> Self {
         Self {
-            onboard_command: "secret-manager release-signing onboard".to_string(),
-            sync_command: "secret-manager sync".to_string(),
+            onboard_command: None,
+            sync_command: Some("secret-manager sync".to_string()),
             pending_action: DEFAULT_PENDING_ACTION.to_string(),
         }
     }
@@ -66,8 +69,8 @@ impl CliGuidance {
     /// the unparameterized entry points.
     pub fn legacy_canix() -> Self {
         Self {
-            onboard_command: "canix secret release-signing onboard".to_string(),
-            sync_command: "canix secret sync".to_string(),
+            onboard_command: Some("canix secret release-signing onboard".to_string()),
+            sync_command: Some("canix secret sync".to_string()),
             pending_action: PENDING_ACTION.to_string(),
         }
     }
@@ -461,14 +464,18 @@ impl OnboardReport {
             .filter(|repo| repo.status == RepoStatus::DeliveryIncomplete)
             .collect();
         if !incomplete.is_empty() {
+            let repos = incomplete
+                .iter()
+                .map(|repo| repo.repo.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let retry = match guidance.onboard_command.as_deref() {
+                Some(cmd) => format!("rerun `{cmd} --repo <repo> --rotate` for each"),
+                None => "rerun release-signing onboarding in rotate mode for each repository"
+                    .to_string(),
+            };
             parts.push(format!(
-                "release-signing delivery is incomplete for {}: the new pair is installed and staged. Commit the paths named in each entry (or unstage them with `git restore --staged`), then rerun `{} --repo <repo> --rotate` for each (a fresh pair, both secrets delivered again, no key touch), then rekey",
-                incomplete
-                    .iter()
-                    .map(|repo| repo.repo.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                guidance.onboard_command
+                "release-signing delivery is incomplete for {repos}: the new pair is installed and staged. Commit the paths named in each entry (or unstage them with `git restore --staged`), then {retry} (a fresh pair, both secrets delivered again, no key touch), then rekey"
             ));
         }
         parts.join(". ")
@@ -547,11 +554,18 @@ impl RepoReport {
 }
 
 fn recovery(repo: &str, action: &'static str, guidance: &CliGuidance) -> String {
-    let rotate = if action == "rotate" { " --rotate" } else { "" };
-    format!(
-        "Fix the cause named above and rerun `{} --repo {repo}{rotate}`",
-        guidance.onboard_command
-    )
+    match guidance.onboard_command.as_deref() {
+        Some(cmd) => {
+            let rotate = if action == "rotate" { " --rotate" } else { "" };
+            format!("Fix the cause named above and rerun `{cmd} --repo {repo}{rotate}`")
+        }
+        None if action == "rotate" => {
+            format!("Fix the cause named above and rerun release-signing rotation for {repo}")
+        }
+        None => {
+            format!("Fix the cause named above and rerun release-signing onboarding for {repo}")
+        }
+    }
 }
 
 /// Store-relative paths of one repository's minisign files.
@@ -639,10 +653,14 @@ pub fn repository_report_with_guidance(
         );
     }
     if action == "keep" && extra.is_none() {
-        notes.push(format!(
-            "sources kept; deliver them with `{} --target ...` if the forge secrets are missing",
-            guidance.sync_command
-        ));
+        match guidance.sync_command.as_deref() {
+            Some(cmd) => notes.push(format!(
+                "sources kept; deliver them with `{cmd} --target ...` if the forge secrets are missing"
+            )),
+            None => notes.push(
+                "sources kept; run secret sync if the forge secrets are missing".to_string(),
+            ),
+        }
     }
     let (status, error, recovery) = match delivered.failure {
         None => (RepoStatus::Ok, None, None),
@@ -651,12 +669,17 @@ pub fn repository_report_with_guidance(
             Some(format!("{failure:#}")),
             Some({
                 let paths = RepoPaths::of(project);
+                let retry = match guidance.onboard_command.as_deref() {
+                    Some(cmd) => format!("rerun `{cmd} --repo {} --rotate`", project.repo),
+                    None => format!(
+                        "rerun release-signing onboarding in rotate mode for {}",
+                        project.repo
+                    ),
+                };
                 format!(
-                    "The new pair is installed and staged. Commit {} (or unstage it with `git restore --staged {}`), then rerun `{} --repo {} --rotate`: it mints a fresh pair and delivers both again (no key touch), then rekey",
+                    "The new pair is installed and staged. Commit {} (or unstage it with `git restore --staged {}`), then {retry}: it mints a fresh pair and delivers both again (no key touch), then rekey",
                     paths.listed(),
                     paths.shell_words(),
-                    guidance.onboard_command,
-                    project.repo
                 )
             }),
         ),
@@ -2202,9 +2225,21 @@ mod tests {
         let project = project("caniko/demo", true);
 
         let generic = CliGuidance::generic();
-        assert!(!generic.onboard_command.contains("canix"));
-        assert!(!generic.sync_command.contains("canix"));
+        assert_eq!(generic.onboard_command, None);
+        assert_eq!(generic.sync_command.as_deref(), Some("secret-manager sync"));
         assert!(!generic.pending_action.contains("canix"));
+
+        let generic_failed = RepoReport::failed_with_guidance(
+            Some(&project),
+            "caniko/demo",
+            "create",
+            &anyhow!("boom"),
+            &generic,
+        );
+        let generic_recovery = generic_failed.recovery.as_deref().unwrap();
+        assert!(!generic_recovery.contains("secret-manager release-signing"));
+        assert!(!generic_recovery.contains("canix"));
+        assert!(generic_recovery.contains("release-signing onboarding for caniko/demo"));
 
         // Existing unparameterized entry points preserve legacy Canix commands
         // until embedders switch to `*_with_guidance`.
@@ -2243,8 +2278,8 @@ mod tests {
         assert!(!keep_generic.note.as_deref().unwrap().contains("canix"));
 
         let custom = CliGuidance {
-            onboard_command: "fleet-cli release onboard".to_string(),
-            sync_command: "fleet-cli sync".to_string(),
+            onboard_command: Some("fleet-cli release onboard".to_string()),
+            sync_command: Some("fleet-cli sync".to_string()),
             pending_action: "Run fleet-cli rekey.".to_string(),
         };
         let keep_custom = repository_report_with_guidance(

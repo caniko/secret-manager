@@ -492,7 +492,7 @@ fn dockerconfig(
             .any(|c| c.is_ascii_whitespace() || c.is_control())
     {
         bail!(
-            "refusing to sync kubernetes {}/{}/secret/{}: the dockerconfigjson value is empty or contains whitespace or control characters; re-enroll it with `dockerhub-pat --replace`",
+            "refusing to sync kubernetes {}/{}/secret/{}: the dockerconfigjson value is empty or contains whitespace or control characters; replace the stored Docker Hub PAT and retry sync",
             destination.context,
             destination.namespace,
             destination.secret
@@ -1315,7 +1315,10 @@ username = "robot"
         ] {
             let error = format!("{:#}", render(pull, &values(&[bad])).err().unwrap());
             assert!(error.contains("nrp/syndb/secret/pull"), "{error}");
-            assert!(error.contains("dockerhub-pat --replace"), "{error}");
+            assert!(
+                error.contains("replace the stored Docker Hub PAT and retry sync"),
+                "{error}"
+            );
             assert!(bad.is_empty() || !error.contains(bad.trim()), "{error}");
         }
         assert!(
