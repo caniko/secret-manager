@@ -773,18 +773,35 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     })
 }
 
-/// Choose `S.` when the registry imports the schema under the legacy `S` alias,
-/// and bare inherited class names for schema-amending registries without it.
+/// Choose `S.` only when the registry explicitly imports `SecretRegistry.pkl`
+/// under the legacy `S` alias; otherwise use bare inherited class names so
+/// schema-amending registries that import unrelated modules as `S` evaluate
+/// cleanly.
 fn schema_class_prefix(current: &str) -> &'static str {
     let stripped = strip_pkl_comments(current);
-    let imports_s = stripped.lines().any(|line| {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        matches!(
-            tokens.as_slice(),
-            ["import", _, "as", "S"] | ["import*", _, "as", "S"]
-        )
+    let imports_schema_as_s = stripped.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("import*")
+            .or_else(|| trimmed.strip_prefix("import"))
+        else {
+            return false;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let Some(after_open) = rest.strip_prefix('"') else {
+            return false;
+        };
+        let Some((path, tail)) = after_open.split_once('"') else {
+            return false;
+        };
+        let tail_tokens: Vec<&str> = tail.split_whitespace().collect();
+        tail_tokens.as_slice() == ["as", "S"]
+            && (path == "SecretRegistry.pkl" || path.ends_with("/SecretRegistry.pkl"))
     });
-    if imports_s { "S." } else { "" }
+    if imports_schema_as_s { "S." } else { "" }
 }
 
 fn render_runner_env_scope_body(
@@ -1459,11 +1476,13 @@ mod tests {
             .canonicalize()
             .unwrap();
         let schema_str = schema.to_str().unwrap();
+        let labels = dir.path().join("labels.pkl");
+        fs::write(&labels, "team = \"team\"\n").unwrap();
         let real = dir.path().join("registry.pkl");
         fs::write(
             &real,
             format!(
-                "amends \"{schema_str}\"\nscopes = new {{ [\"team\"] = new EnvRegistry {{}} }}\n"
+                "amends \"{schema_str}\"\nimport \"labels.pkl\" as S\nscopes = new {{ [S.team] = new EnvRegistry {{}} }}\n"
             ),
         )
         .unwrap();

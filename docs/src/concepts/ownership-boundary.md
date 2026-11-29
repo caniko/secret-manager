@@ -24,7 +24,8 @@ mechanics from both consumer data repositories and cooperating owned flakes.
     optional private temporary directories for dependency-consuming generators.
   - `mkRuntimeSecretFile`: private regular-file materialization via
     `age.secrets` (`path`, `symlink = false`, `0400` default) with opt-in
-    root-owned, non-service-writable parent directory creation via
+    root-owned, non-service-writable parent directory creation under the
+    helper-owned `/run/secret-manager/<dir>` namespace via
     `systemd.tmpfiles.settings` (`0700` for `root`, `0710` with traversal via
     `group`/`dirGroup` for non-root services), without world-readable `0444`
     runner defaults. Caller-managed parent directories (`manageDir = false`)

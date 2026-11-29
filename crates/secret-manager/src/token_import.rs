@@ -67,7 +67,7 @@ impl ImportTokenArgs {
         protection::with_protection(
             protection::enter_scope,
             CredentialProtection::acquire,
-            || self.import_from_reader(io::stdin().lock()),
+            || self.import_from_reader(RawStdin),
         )
     }
 
@@ -126,6 +126,24 @@ impl ImportTokenArgs {
 
         eprintln!("encrypted token stored: {}", out.display());
         Ok(())
+    }
+}
+
+/// Unbuffered reader over `STDIN_FILENO` so plaintext never passes through
+/// `std::io::Stdin`'s global non-zeroized buffer.
+struct RawStdin;
+
+impl Read for RawStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = buf.len().min(isize::MAX as usize);
+        // SAFETY: `buf` is valid for writes of `len` bytes and `STDIN_FILENO`
+        // is read without taking ownership of the file descriptor.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), len) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
     }
 }
 
