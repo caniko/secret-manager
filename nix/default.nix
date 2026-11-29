@@ -521,6 +521,19 @@ nix-manager-core.lib.mkManagerOutputs {
           name = "..";
           path = "/run/agenix/detritus_tokens";
         })).success;
+      credUnsafeUnitCharsBlocked =
+        !(builtins.tryEval (secretLib.mkCredentialBinding {
+          name = "bad-nl";
+          path = "/run/demo/token\n# suffix";
+        })).success
+        && !(builtins.tryEval (secretLib.mkCredentialBinding {
+          name = "bad-space";
+          path = "/run/demo/token ";
+        })).success
+        && !(builtins.tryEval (secretLib.mkCredentialBinding {
+          name = "bad-backslash";
+          path = "/run/demo/token\\";
+        })).success;
       nullScriptGenBlocked =
         !(builtins.tryEval
           ((secretLib.mkRuntimeSecretFile {
@@ -662,6 +675,7 @@ nix-manager-core.lib.mkManagerOutputs {
       assert nullGroupManagedDirBlocked;
       assert credStoreRootBlocked;
       assert credDotNameBlocked;
+      assert credUnsafeUnitCharsBlocked;
       assert credPercent.sourcePath == "/run/demo/token%0";
       assert credPercent.loadCredential == "demo:/run/demo/token%%0";
       assert credPercent.serviceConfig.LoadCredential == ["demo:/run/demo/token%%0"];

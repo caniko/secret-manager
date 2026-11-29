@@ -693,6 +693,7 @@
     pathStr = toString path;
     validPath =
       isCanonicalAbsPath pathStr
+      && builtins.match "[^[:cntrl:][:space:]\\\\]+" pathStr != null
       && pathStr != builtins.storeDir
       && !(lib.hasPrefix "${builtins.storeDir}/" pathStr);
     escapedPath = builtins.replaceStrings ["%"] ["%%"] pathStr;

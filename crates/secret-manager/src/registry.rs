@@ -515,16 +515,16 @@ fn update_and_validate_pkl_registry(
         );
     }
 
-    // Filter candidate prefixes to those whose target module may define
-    // `EnvRegistry` (failing closed on probe errors or partial/older schema
-    // versions that omit `runnerFileEnv`), and refuse if more than one
-    // distinct schema module is referenced: `pklr` does not enforce official
-    // Pkl's nominal module identity across property type annotations and
-    // initializers.
+    // Filter candidate prefixes to those whose target module may define or
+    // re-export Pkl classes (failing closed on remote URIs, unreadable files,
+    // or any module declaring `class`/`typealias`/`amends`/`extends`/`import`),
+    // and refuse if more than one distinct schema module is referenced: `pklr`
+    // does not enforce official Pkl's nominal module identity across property
+    // type annotations and initializers.
     let has_inheritance = prefixes.iter().any(|c| c.prefix.is_empty());
     let schema_prefixes: Vec<(String, &CandidatePrefix)> = prefixes
         .iter()
-        .filter(|c| probe_may_define_env_registry(parent, c))
+        .filter(|c| module_may_define_classes(parent, c))
         .map(|c| (canonical_module_id(parent, &c.uri), c))
         .collect();
     if schema_prefixes.is_empty() {
@@ -546,6 +546,15 @@ fn update_and_validate_pkl_registry(
     let mut last_err = None;
     for (_, candidate_prefix) in &schema_prefixes {
         let prefix = candidate_prefix.prefix.as_str();
+        if let Some(span) = &scopes_span
+            && !span.is_compatible_with_prefix(prefix)
+        {
+            last_err = Some(anyhow::anyhow!(
+                "incompatible declared `scopes` type in {} for schema prefix `{prefix}`; edit the registry manually",
+                path.display()
+            ));
+            continue;
+        }
         let scope_body = render_runner_env_scope_body(
             scope,
             scope_exists,
@@ -627,49 +636,52 @@ fn canonical_module_id(parent: &Path, uri: &str) -> String {
         .unwrap_or_else(|_| uri.to_string())
 }
 
-/// Return true if the candidate module may define an `EnvRegistry` class (including
-/// older/partial schema versions without `runnerFileEnv` or with required fields).
-/// Only returns false when `pklr` positively evaluates `new Probe.EnvRegistry {}`
-/// as an empty dynamic object with no class defaults, proving the module is a
-/// non-schema helper.
-fn probe_may_define_env_registry(parent: &Path, candidate: &CandidatePrefix) -> bool {
-    let uri = &candidate.uri;
-    let probe = if candidate.prefix.is_empty() {
-        format!(
-            "amends \"{uri}\"\n\
-             scopes {{\n  \
-               [\"e\"] = new EnvRegistry {{}}\n\
-             }}\n"
-        )
+/// Return true if the candidate module may define or re-export Pkl classes
+/// (including empty classes like `class EnvRegistry {}`, older schema versions
+/// without `runnerFileEnv`, or remote URIs). Only returns false when the target
+/// is a readable local file that passes strict lexing and contains zero
+/// `class`, `typealias`, `amends`, `extends`, or `import` keywords.
+fn module_may_define_classes(parent: &Path, candidate: &CandidatePrefix) -> bool {
+    let local_path = if let Some(file_path) = candidate.uri.strip_prefix("file://") {
+        PathBuf::from(file_path)
+    } else if candidate.uri.contains("://") {
+        return true;
     } else {
-        format!(
-            "import \"{uri}\" as Probe\n\
-             scopes = new Mapping {{\n  \
-               [\"e\"] = new Probe.EnvRegistry {{}}\n\
-             }}\n"
-        )
+        parent.join(&candidate.uri)
     };
-    let Ok(mut temp) = tempfile::Builder::new()
-        .prefix(".secret-manager-probe-")
-        .suffix(".pkl")
-        .tempfile_in(parent)
-    else {
+    let Ok(src) = fs::read_to_string(&local_path) else {
         return true;
     };
-    if temp.write_all(probe.as_bytes()).is_err() {
+    let Ok(stripped) = strip_pkl_comments_strict(&src, &local_path) else {
         return true;
+    };
+    contains_pkl_keyword(
+        &stripped,
+        &["class", "typealias", "amends", "extends", "import"],
+    )
+}
+
+fn contains_pkl_keyword(stripped: &str, keywords: &[&str]) -> bool {
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = skip_plain_pkl_string(bytes, i);
+            continue;
+        }
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
+        if at_word_start {
+            let rest = &stripped[i..];
+            for kw in keywords {
+                if rest.starts_with(kw) && is_ident_boundary_byte(bytes.get(i + kw.len())) {
+                    return true;
+                }
+            }
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
-    let Ok(val) = pkl::load_sync::<serde_json::Value>(temp.path()) else {
-        return true;
-    };
-    let Some(env) = val
-        .get("scopes")
-        .and_then(|v| v.get("e"))
-        .and_then(|v| v.as_object())
-    else {
-        return true;
-    };
-    !env.is_empty()
+    false
 }
 
 struct ScopesSpan {
@@ -684,6 +696,26 @@ struct ScopesSpan {
     /// True when written with bare `= new { ... }` (rewritten to `= new Mapping { ... }`
     /// so official Pkl can infer the amended parent type across chained `{ ... }`).
     needs_mapping_type: bool,
+    /// Optional declared type annotation on `scopes` (comment-stripped).
+    type_annotation: Option<String>,
+    /// Optional explicit `Mapping<...>` type on the RHS `new Mapping<...>` initializer.
+    rhs_mapping_type: Option<String>,
+}
+
+impl ScopesSpan {
+    fn is_compatible_with_prefix(&self, prefix: &str) -> bool {
+        let check = |ty: &str| is_compatible_scopes_type(ty, prefix);
+        self.type_annotation.as_deref().is_none_or(check)
+            && self.rhs_mapping_type.as_deref().is_none_or(check)
+    }
+}
+
+fn is_compatible_scopes_type(ty: &str, prefix: &str) -> bool {
+    let compact: String = ty.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact == "Mapping"
+        || compact == "Any"
+        || compact == format!("Mapping<String,{prefix}EnvRegistry>")
+        || compact == format!("Mapping<Any,{prefix}EnvRegistry>")
 }
 
 /// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
@@ -856,11 +888,10 @@ fn strip_pkl_comments_strict(src: &str, path: &Path) -> Result<String> {
     Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopesRhsKind {
     Unsupported,
     BareNew,
-    TypedOrSuper,
+    TypedOrSuper(Option<String>),
 }
 
 /// Classify the RHS header between `=` and the opening `{` of a top-level
@@ -875,14 +906,14 @@ fn classify_scopes_rhs_header(header: &str, path: &Path) -> ScopesRhsKind {
         return ScopesRhsKind::BareNew;
     }
     if trimmed == "(super.scopes)" || trimmed == "super.scopes" {
-        return ScopesRhsKind::TypedOrSuper;
+        return ScopesRhsKind::TypedOrSuper(None);
     }
     if let Some(rest) = trimmed.strip_prefix("new")
         && rest.starts_with(char::is_whitespace)
     {
         let ty = rest.trim();
         if ty == "Mapping" || (ty.starts_with("Mapping<") && ty.ends_with('>')) {
-            return ScopesRhsKind::TypedOrSuper;
+            return ScopesRhsKind::TypedOrSuper(Some(ty.to_string()));
         }
     }
     ScopesRhsKind::Unsupported
@@ -897,8 +928,11 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     let mut depth: usize = 0;
     let mut line_start = true;
     let mut in_scopes = false;
+    let mut colon_pos: Option<usize> = None;
     let mut equals_pos: Option<usize> = None;
     let mut needs_mapping_type = false;
+    let mut type_annotation: Option<String> = None;
+    let mut rhs_mapping_type: Option<String> = None;
     let mut first_open_brace: Option<usize> = None;
     let mut scopes_body_started = false;
     let mut last_scopes_close: Option<usize> = None;
@@ -955,6 +989,8 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 close_end,
                 is_amendment_block: equals_pos.is_none(),
                 needs_mapping_type,
+                type_annotation,
+                rhs_mapping_type,
             }));
         }
 
@@ -989,7 +1025,10 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 });
                 if next_ok {
                     in_scopes = true;
+                    colon_pos = None;
                     equals_pos = None;
+                    type_annotation = None;
+                    rhs_mapping_type = None;
                     first_open_brace = None;
                     scopes_body_started = false;
                     i = after;
@@ -1001,7 +1040,18 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
         }
 
         match bytes[i] {
+            b':' if in_scopes
+                && !scopes_body_started
+                && equals_pos.is_none()
+                && colon_pos.is_none() =>
+            {
+                colon_pos = Some(i);
+            }
             b'=' if in_scopes && !scopes_body_started && equals_pos.is_none() => {
+                if let Some(colon) = colon_pos {
+                    let cleaned = strip_pkl_comments_strict(&src[colon + 1..i], path)?;
+                    type_annotation = Some(cleaned.trim().to_string());
+                }
                 equals_pos = Some(i);
             }
             b'{' => {
@@ -1009,13 +1059,22 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                     if let Some(eq) = equals_pos {
                         let header = &src[eq + 1..i];
                         match classify_scopes_rhs_header(header, path) {
-                            ScopesRhsKind::BareNew => needs_mapping_type = true,
-                            ScopesRhsKind::TypedOrSuper => needs_mapping_type = false,
+                            ScopesRhsKind::BareNew => {
+                                needs_mapping_type = true;
+                                rhs_mapping_type = None;
+                            }
+                            ScopesRhsKind::TypedOrSuper(ty) => {
+                                needs_mapping_type = false;
+                                rhs_mapping_type = ty;
+                            }
                             ScopesRhsKind::Unsupported => bail!(
                                 "unsupported top-level `scopes` expression in {}; edit the registry manually",
                                 path.display()
                             ),
                         }
+                    } else if let Some(colon) = colon_pos {
+                        let cleaned = strip_pkl_comments_strict(&src[colon + 1..i], path)?;
+                        type_annotation = Some(cleaned.trim().to_string());
                     }
                     first_open_brace = Some(i);
                 }
@@ -1055,6 +1114,8 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
             close_end,
             is_amendment_block: equals_pos.is_none(),
             needs_mapping_type,
+            type_annotation,
+            rhs_mapping_type,
         }),
         _ => None,
     })
@@ -1136,6 +1197,12 @@ fn parse_plain_pkl_uri<'a>(
 /// before writing.
 fn candidate_class_prefixes(current: &str, path: &Path) -> Result<Vec<CandidatePrefix>> {
     let stripped = strip_pkl_comments_strict(current, path)?;
+    if contains_pkl_keyword(&stripped, &["class", "typealias"]) {
+        bail!(
+            "unsupported local Pkl `class`/`typealias` declaration in {}; edit the registry manually",
+            path.display()
+        );
+    }
     let bytes = stripped.as_bytes();
     let mut prefixes: Vec<CandidatePrefix> = Vec::new();
     let mut inheritance: Option<String> = None;
@@ -2079,13 +2146,19 @@ mod tests {
         fs::create_dir_all(&two_dir).unwrap();
         fs::copy(&schema, two_dir.join("SecretRegistry.pkl")).unwrap();
         fs::copy(&schema, two_dir.join("OtherSchema.pkl")).unwrap();
-        // Older schema version that defines `EnvRegistry` without `runnerFileEnv`.
+        // Older schema version that defines `EnvRegistry` without `runnerFileEnv`,
+        // and an empty `class EnvRegistry {}` module.
         fs::write(
             two_dir.join("PreviousSchema.pkl"),
             "class Source {\n  kind: String\n  name: String\n  relative: String? = null\n}\n\
              class EncryptedSecret {\n  source: Source\n  env: Listing<String> = new {}\n}\n\
              class PlainSecret {\n  source: String\n  value: String\n}\n\
              class EnvRegistry {\n  encrypted: Mapping<String, EncryptedSecret> = new {}\n  plain: Mapping<String, PlainSecret> = new {}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("EmptyClassSchema.pkl"),
+            "class EnvRegistry {}\n",
         )
         .unwrap();
         for (name, src) in [
@@ -2104,22 +2177,6 @@ mod tests {
                  scopes = new Mapping {}\n",
             ),
             (
-                "body-ambiguous.pkl",
-                "import \"SecretRegistry.pkl\" as Registry\n\
-                 import \"OtherSchema.pkl\" as Other\n\n\
-                 typealias Scope = Registry.EnvRegistry\n\
-                 scopes: Mapping<String, Scope> = new {\n  \
-                   local unused = new Other.EnvRegistry {}\n\
-                 }\n",
-            ),
-            (
-                "rhs-mismatch.pkl",
-                "import \"SecretRegistry.pkl\" as Registry\n\
-                 import \"OtherSchema.pkl\" as Other\n\n\
-                 typealias Scope = Registry.EnvRegistry\n\
-                 scopes: Mapping<String, Scope> = new Mapping<String, Other.EnvRegistry> {}\n",
-            ),
-            (
                 "cr-line-comment.pkl",
                 "// comment\rimport \"OtherSchema.pkl\" as Other\n\
                  import \"SecretRegistry.pkl\" as Registry\n\n\
@@ -2136,6 +2193,12 @@ mod tests {
                 "import \"PreviousSchema.pkl\" as Previous\n\
                  import \"SecretRegistry.pkl\" as Current\n\n\
                  scopes: Mapping<String, Previous.EnvRegistry> = new {}\n",
+            ),
+            (
+                "empty-class-schema.pkl",
+                "import \"EmptyClassSchema.pkl\" as Empty\n\
+                 import \"SecretRegistry.pkl\" as Current\n\n\
+                 scopes: Mapping<String, Empty.EnvRegistry> = new {}\n",
             ),
         ] {
             let reg = two_dir.join(name);
@@ -2157,9 +2220,52 @@ mod tests {
             assert_eq!(fs::read_to_string(&reg).unwrap(), src);
         }
 
-        // Raw-string imports, backtick aliases, and `import*` must refuse without
-        // modifying the registry file (matching `d97eb439-registry-raw-import.sh`).
+        // Incompatible declared `scopes` type on a single-schema registry must also refuse.
+        let wrong_ty_reg = two_dir.join("wrong-value-type.pkl");
+        let wrong_ty_src = "import \"SecretRegistry.pkl\" as Current\n\n\
+                            scopes: Mapping<String, Current.Source> = new {}\n";
+        fs::write(&wrong_ty_reg, wrong_ty_src).unwrap();
+        let err = RunnerEnvAddArgs {
+            registry: wrong_ty_reg.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("incompatible"),
+            "wrong-value-type.pkl: unexpected err: {err:#}"
+        );
+        assert_eq!(fs::read_to_string(&wrong_ty_reg).unwrap(), wrong_ty_src);
+
+        // Unsupported Pkl syntax (local class/typealias, raw strings, backtick aliases,
+        // `import*`, interpolations, CR shebangs) must refuse without modifying the file.
         for (name, src) in [
+            (
+                "local-class.pkl",
+                "import \"SecretRegistry.pkl\" as Current\n\
+                 class CustomScope {}\n\
+                 scopes: Mapping<String, CustomScope> = new {}\n",
+            ),
+            (
+                "body-ambiguous.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as Other\n\n\
+                 typealias Scope = Registry.EnvRegistry\n\
+                 scopes: Mapping<String, Scope> = new {\n  \
+                   local unused = new Other.EnvRegistry {}\n\
+                 }\n",
+            ),
+            (
+                "rhs-mismatch.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as Other\n\n\
+                 typealias Scope = Registry.EnvRegistry\n\
+                 scopes: Mapping<String, Scope> = new Mapping<String, Other.EnvRegistry> {}\n",
+            ),
             (
                 "raw-import.pkl",
                 "import \"SecretRegistry.pkl\" as Registry\n\
