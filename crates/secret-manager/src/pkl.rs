@@ -210,10 +210,13 @@ fn evaluate_candidate(
     for (key, value) in [
         ("moduleUri", uri),
         ("moduleText", candidate),
-        // Force full evaluation and type-checking of `scopes` without imposing
-        // PCF/JSON rendering on unrelated module properties (such as functions,
-        // non-string Mapping keys, or custom `output.value`).
-        ("expr", "new PcfRenderer {}.renderValue(scopes)"),
+        // Force full evaluation and type-checking of `scopes` and legacy root
+        // projections without imposing PCF/JSON rendering on unrelated module
+        // properties (such as functions, non-string Mapping keys, or scalar `output.value`).
+        (
+            "expr",
+            "new PcfRenderer {}.renderValue(List(scopes, module.getPropertyOrNull(\"canPersonalPcEnv\"), module.getPropertyOrNull(\"sharedPersonalPcEnv\")))",
+        ),
     ] {
         write_string(input, key)?;
         write_string(input, value)?;

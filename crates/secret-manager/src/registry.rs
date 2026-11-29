@@ -2216,6 +2216,26 @@ mod tests {
                 );
             }
         }
+        // Legacy root projections (`canPersonalPcEnv` / `sharedPersonalPcEnv`) must
+        // also be validated under the final URI even when `scopes` itself is unconstrained.
+        let legacy_constrained = schema.replace(
+            "canPersonalPcEnv: EnvRegistry? = null",
+            "canPersonalPcEnv: EnvRegistry?(scopes.isEmpty || !reflect.moduleOf(module).uri.endsWith(\"/registry.pkl\")) = null",
+        );
+        fs::write(parent.join("SecretRegistry.pkl"), legacy_constrained).unwrap();
+        fs::write(&path, initial).unwrap();
+        let err = RunnerEnvAddArgs {
+            registry: path.clone(),
+            id: "demo-token".into(),
+            secret: "age/secrets/demo.age".into(),
+            env: "DEMO_TOKEN_FILE".into(),
+            scope: Some("team".into()),
+            instances: vec!["runnerA".into()],
+        }
+        .run()
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Type constraint"), "{err:#}");
+        assert_eq!(fs::read(&path).unwrap(), initial.as_bytes());
     }
 
     #[test]
