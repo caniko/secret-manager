@@ -746,42 +746,12 @@ fn verify_inherited_scopes_chain(
     )
 }
 
-fn skip_pkl_backtick_ident_checked(
-    src: &str,
-    start: usize,
-    path: Option<&Path>,
-) -> Result<Option<usize>> {
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'`') {
-        return Ok(None);
-    }
-    let mut i = start + 1;
-    while i < bytes.len() && bytes[i] != b'`' && bytes[i] != b'\n' && bytes[i] != b'\r' {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'`') {
-        return Ok(Some(i + 1));
-    }
-    if let Some(path) = path {
-        bail!(
-            "unterminated backtick-quoted Pkl identifier in inherited module {}; edit the registry manually",
-            path.display()
-        );
-    }
-    Ok(Some(i))
-}
-
-fn skip_pkl_backtick_ident_end(src: &str, start: usize) -> Option<usize> {
-    skip_pkl_backtick_ident_checked(src, start, None)
-        .ok()
-        .flatten()
-}
-
-/// Skip a Pkl string literal (`"..."`, `"""..."""`, `#+"..."#+`, or
-/// `#+"""..."""#+`) in read-only schema/parent files (such as
-/// `SecretRegistry.pkl`, which uses a raw regex literal in `RotationCatalogue`).
-/// When `path` is `Some`, refuses string interpolations (`\(` / `\#+(`) and
-/// unterminated string literals/escapes so no scanner can be desynchronized.
+/// Skip a single-line Pkl string literal (`"..."` or `#+"..."#+`) in read-only
+/// schema/parent files (such as `SecretRegistry.pkl`, which uses a single-line
+/// raw regex literal in `RotationCatalogue`).
+/// When `path` is `Some`, refuses triple-quoted strings, string interpolations
+/// (`\(` / `\#+(`), and unterminated string literals/escapes so no scanner can
+/// be desynchronized.
 fn skip_any_pkl_string_end_checked(
     src: &str,
     start: usize,
@@ -796,11 +766,18 @@ fn skip_any_pkl_string_end_checked(
     if quote_pos >= bytes.len() || bytes[quote_pos] != b'"' {
         return Ok(None);
     }
-    let triple =
-        quote_pos + 2 < bytes.len() && bytes[quote_pos + 1] == b'"' && bytes[quote_pos + 2] == b'"';
-    let mut i = quote_pos + if triple { 3 } else { 1 };
+    if quote_pos + 2 < bytes.len() && bytes[quote_pos + 1] == b'"' && bytes[quote_pos + 2] == b'"' {
+        if let Some(path) = path {
+            bail!(
+                "unsupported triple-quoted Pkl string in inherited module {}; edit the registry manually",
+                path.display()
+            );
+        }
+        return Ok(Some(bytes.len()));
+    }
+    let mut i = quote_pos + 1;
     while i < bytes.len() {
-        if !triple && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
             if let Some(path) = path {
                 bail!(
                     "unterminated Pkl string literal in inherited module {}; edit the registry manually",
@@ -836,16 +813,7 @@ fn skip_any_pkl_string_end_checked(
             i = esc_pos + ch.len_utf8();
             continue;
         }
-        if triple {
-            if i + 2 + hashes < bytes.len()
-                && bytes[i] == b'"'
-                && bytes[i + 1] == b'"'
-                && bytes[i + 2] == b'"'
-                && (0..hashes).all(|k| bytes[i + 3 + k] == b'#')
-            {
-                return Ok(Some(i + 3 + hashes));
-            }
-        } else if bytes[i] == b'"'
+        if bytes[i] == b'"'
             && i + hashes < bytes.len()
             && (0..hashes).all(|k| bytes[i + 1 + k] == b'#')
         {
@@ -870,18 +838,14 @@ fn skip_any_pkl_string_end(src: &str, start: usize) -> Option<usize> {
 }
 
 /// Strip comments from a read-only inherited schema/parent module while
-/// preserving string literals (including raw regexes in `SecretRegistry.pkl`)
-/// and refusing interpolations, bare `#` syntax, or unterminated literals.
+/// preserving single-line string literals (including single-line raw regexes
+/// in `SecretRegistry.pkl`) and refusing backtick identifiers, triple-quoted
+/// strings, interpolations, bare `#` syntax, or unterminated literals.
 fn strip_pkl_comments_permissive(src: &str, path: &Path) -> Result<String> {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = skip_pkl_backtick_ident_checked(src, i, Some(path))? {
-            out.push_str(&src[i..end]);
-            i = end;
-            continue;
-        }
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -900,6 +864,12 @@ fn strip_pkl_comments_permissive(src: &str, path: &Path) -> Result<String> {
             i = end;
             out.push(' ');
             continue;
+        }
+        if bytes[i] == b'`' {
+            bail!(
+                "unsupported backtick-quoted Pkl identifier in inherited module {}; edit the registry manually",
+                path.display()
+            );
         }
         if let Some(end) = skip_any_pkl_string_end_checked(src, i, Some(path))? {
             out.push_str(&src[i..end]);
@@ -925,10 +895,6 @@ fn find_plain_inheritance_uri(cleaned: &str, path: &Path) -> Result<Option<Strin
     let mut depth: usize = 0;
     let mut found: Option<String> = None;
     while i < bytes.len() {
-        if let Some(end) = skip_pkl_backtick_ident_end(cleaned, i) {
-            i = end;
-            continue;
-        }
         if let Some(end) = skip_any_pkl_string_end(cleaned, i) {
             i = end;
             continue;
@@ -1007,10 +973,6 @@ fn has_pkl_class_decl(cleaned: &str, class_name: &str) -> bool {
     let mut i = 0;
     let mut depth: usize = 0;
     while i < bytes.len() {
-        if let Some(end) = skip_pkl_backtick_ident_end(cleaned, i) {
-            i = end;
-            continue;
-        }
         if let Some(end) = skip_any_pkl_string_end(cleaned, i) {
             i = end;
             continue;
@@ -1057,11 +1019,6 @@ fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Opti
     let mut depth: usize = 0;
     let mut line_start = true;
     while i < bytes.len() {
-        if let Some(end) = skip_pkl_backtick_ident_end(cleaned, i) {
-            i = end;
-            line_start = false;
-            continue;
-        }
         if let Some(end) = skip_any_pkl_string_end(cleaned, i) {
             i = end;
             line_start = false;
@@ -1101,10 +1058,6 @@ fn find_top_level_scopes_span_lenient(cleaned: &str, path: &Path) -> Result<Opti
                 let mut colon_pos = None;
                 let mut equals_pos = None;
                 while j < bytes.len() {
-                    if let Some(end) = skip_pkl_backtick_ident_end(cleaned, j) {
-                        j = end;
-                        continue;
-                    }
                     if let Some(end) = skip_any_pkl_string_end(cleaned, j) {
                         j = end;
                         continue;
@@ -1223,10 +1176,6 @@ fn contains_pkl_keyword(stripped: &str, keywords: &[&str]) -> bool {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(end) = skip_pkl_backtick_ident_end(stripped, i) {
-            i = end;
-            continue;
-        }
         if let Some(end) = skip_any_pkl_string_end(stripped, i) {
             i = end;
             continue;
@@ -2914,6 +2863,34 @@ mod tests {
             backtick_fake_class_schema,
         )
         .unwrap();
+        let open_base = format!(
+            "open module OpenBase\n{}",
+            fs::read_to_string(&schema).unwrap()
+        );
+        fs::write(two_dir.join("OpenBase.pkl"), open_base).unwrap();
+        fs::write(
+            two_dir.join("ParentBacktickBraceBeforeScopes.pkl"),
+            "extends \"OpenBase.pkl\"\nlocal `brace {` = 1\nscopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentQuotedScopes.pkl"),
+            "extends \"OpenBase.pkl\"\n`scopes`: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        for parent_name in [
+            "ParentBacktickBraceBeforeScopes.pkl",
+            "ParentQuotedScopes.pkl",
+        ] {
+            let err =
+                verify_inherited_scopes_chain(&two_dir, parent_name, &two_dir.join("child.pkl"))
+                    .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("unsupported backtick-quoted Pkl identifier in inherited module"),
+                "{parent_name}: unexpected guard err: {err:#}"
+            );
+        }
         // A preceding `$local` identifier must not be mistaken for a `local` modifier
         // on the following public `class RunnerFileEnvTarget`.
         let dollar_local_schema = fs::read_to_string(&schema).unwrap().replace(
@@ -2978,6 +2955,14 @@ mod tests {
             (
                 "child-backtick-fake-class.pkl",
                 "amends \"ParentBacktickFakeClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-brace-before-scopes.pkl",
+                "amends \"ParentBacktickBraceBeforeScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-quoted-scopes.pkl",
+                "amends \"ParentQuotedScopes.pkl\"\nscopes = new Mapping {}\n",
             ),
         ] {
             let reg = two_dir.join(name);
