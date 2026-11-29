@@ -2227,7 +2227,7 @@ mod tests {
         for output in [
             "",
             "output { value = \"ignored\" }\n",
-            "output { renderer = new JsonRenderer {}; value = new Dynamic { label = trace(\"ok\") } }\n",
+            "helper = (x) -> x\nscopes = new Mapping<String, S.EnvRegistry> {\n  [trace(\"other\")] = new S.EnvRegistry {}\n}\noutput { renderer = new JsonRenderer {}; value = new Dynamic { label = trace(\"ok\") } }\n",
         ] {
             fs::write(
                 &path,

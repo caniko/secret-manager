@@ -210,9 +210,10 @@ fn evaluate_candidate(
     for (key, value) in [
         ("moduleUri", uri),
         ("moduleText", candidate),
-        // Custom output.value can hide scopes from Pkl's lazy type checks, and
-        // forcing output.text breaks valid registries with `output { value = "ignored" }`.
-        ("expr", "new PcfRenderer {}.renderValue(List(this, scopes))"),
+        // Force full evaluation and type-checking of `scopes` without imposing
+        // PCF/JSON rendering on unrelated module properties (such as functions,
+        // non-string Mapping keys, or custom `output.value`).
+        ("expr", "new PcfRenderer {}.renderValue(scopes)"),
     ] {
         write_string(input, key)?;
         write_string(input, value)?;
