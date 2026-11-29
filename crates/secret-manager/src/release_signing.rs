@@ -1792,7 +1792,7 @@ mod tests {
                 .success()
         );
         let writes = [LocalWrite::plain(&target, b"replacement")];
-        let staged = [target.as_path()];
+        let staged = [Path::new(":(top)key.age")];
 
         let err = install_local(root, &writes, &staged, |write| {
             std::fs::write(&write.path, b"replacement")?;
