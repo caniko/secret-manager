@@ -1173,7 +1173,10 @@ fn write_source(encryptor: &StreamEncryptor, path: &Path, plaintext: &[u8]) -> R
 /// `git add` only the sources this run wrote.
 pub fn stage_sources(root: &Path, paths: &[&Path]) -> Result<()> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["add", "--"]);
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--literal-pathspecs", "add", "--"]);
     for path in paths {
         command.arg(path);
     }
@@ -1193,7 +1196,10 @@ pub fn unstage(root: &Path, paths: &[&Path]) -> Result<()> {
         return Ok(());
     }
     let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["reset", "--quiet", "--"]);
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--literal-pathspecs", "reset", "--quiet", "--"]);
     for path in paths {
         command.arg(path);
     }

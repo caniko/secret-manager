@@ -636,7 +636,9 @@ fn stage_paths(repo_root: &Path, paths: &[PathBuf], no_stage: bool) -> Result<()
     crate::rotate::run_child(
         repo_root,
         "git",
-        std::iter::once("add").chain(rels.iter().map(String::as_str)),
+        ["--literal-pathspecs", "add", "--"]
+            .into_iter()
+            .chain(rels.iter().map(String::as_str)),
     )
 }
 
@@ -683,19 +685,18 @@ fn validate_module_containment(repo_root: &Path, modules: &[RenderedModule]) -> 
         for component in rel.components() {
             path.push(component);
             match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    bail!(
+                        "module path {} contains symlink {}",
+                        rel.display(),
+                        path.display()
+                    );
+                }
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
                 Err(err) => {
                     return Err(err).with_context(|| format!("inspecting {}", path.display()));
                 }
-            }
-            path =
-                fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
-            if !path.starts_with(&root) {
-                bail!(
-                    "module path {} resolves outside the checkout",
-                    rel.display()
-                );
             }
         }
     }
@@ -778,14 +779,7 @@ fn stage_modules_for_generate(
         return Ok(());
     }
     let paths = touched_paths(repo_root, modules, &[], false);
-    let rels = paths
-        .iter()
-        .map(|p| display_rel(repo_root, p))
-        .collect::<Vec<_>>();
-    exec::run(
-        "git",
-        std::iter::once("add").chain(rels.iter().map(String::as_str)),
-    )
+    stage_paths(repo_root, &paths, false)
 }
 
 fn generate_declared_secrets(
@@ -1240,6 +1234,35 @@ mod tests {
     use crate::render::Stack;
 
     #[test]
+    fn stage_paths_treats_module_directory_as_literal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        let unrelated = "wiring-old/token.nix";
+        fs::create_dir(root.join("wiring-old")).unwrap();
+        fs::write(root.join(unrelated), "original\n").unwrap();
+        git(&["add", "--", unrelated]);
+        fs::write(root.join(unrelated), "edited\n").unwrap();
+
+        fs::create_dir(root.join("wiring*")).unwrap();
+        let target = root.join("wiring*/token.nix");
+        fs::write(&target, "generated\n").unwrap();
+        stage_paths(root, &[target], false).unwrap();
+
+        assert_eq!(git(&["show", ":wiring*/token.nix"]), "generated\n");
+        assert_eq!(git(&["diff", "--name-only"]), format!("{unrelated}\n"));
+    }
+
+    #[test]
     fn custom_module_layout_cannot_write_outside_checkout() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("checkout");
@@ -1284,7 +1307,7 @@ mod tests {
             };
             assert!(
                 err.to_string().contains(if render_ok {
-                    "outside the checkout"
+                    "contains symlink"
                 } else {
                     "checkout-relative module path"
                 }),
@@ -1294,6 +1317,32 @@ mod tests {
             assert_eq!(fs::read_dir(&sibling).unwrap().count(), 1);
             assert!(!root.join("leaf/token.nix").exists());
         }
+    }
+
+    #[test]
+    fn module_preflight_rejects_directory_symlink_inside_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("actual/nested");
+        fs::create_dir_all(&dir).unwrap();
+        let original = "{\n  imports = [ ];\n}\n";
+        fs::write(dir.join("default.nix"), original).unwrap();
+        std::os::unix::fs::symlink("actual", root.join("redirect")).unwrap();
+        let module = RenderedModule {
+            path: PathBuf::from("redirect/nested/token.nix"),
+            default_nix: PathBuf::from("redirect/nested/default.nix"),
+            body: "{}".into(),
+            secret_path: PathBuf::from("age/token.age"),
+            stack: Stack::Home,
+        };
+
+        let err = write_modules(root, &[module]).unwrap_err();
+        assert!(err.to_string().contains("contains symlink"), "{err:#}");
+        assert!(!dir.join("token.nix").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("default.nix")).unwrap(),
+            original
+        );
     }
 
     #[test]

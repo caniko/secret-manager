@@ -261,17 +261,17 @@ impl RunnerEnvAddArgs {
         let target_path = fs::canonicalize(&self.registry)
             .with_context(|| format!("resolving registry path {}", self.registry.display()))?;
         let _lock = acquire_registry_lock(&target_path)?;
-        let registry = load_registry(&target_path)?;
-        let scope = resolve_target_scope(&registry, self.scope.as_deref())?;
-        ensure_id_absent(&registry, &self.id)?;
-        let scope_exists = registry.scopes.contains_key(&scope);
+        let existing = fs::symlink_metadata(&target_path)
+            .with_context(|| format!("inspecting {}", target_path.display()))?;
+        if !existing.is_file() {
+            bail!("{} is not a regular registry file", target_path.display());
+        }
         let current = fs::read_to_string(&target_path)
             .with_context(|| format!("reading {}", target_path.display()))?;
-        update_and_validate_pkl_registry(
+        let scope = update_and_validate_pkl_registry(
             &target_path,
             &current,
-            &scope,
-            scope_exists,
+            existing.permissions(),
             &self,
             &instances,
             validate,
@@ -502,22 +502,29 @@ fn validate_with_official_pkl(path: &Path, candidate: &str) -> Result<()> {
 fn update_and_validate_pkl_registry(
     path: &Path,
     current: &str,
-    scope: &str,
-    scope_exists: bool,
+    existing_perms: fs::Permissions,
     args: &RunnerEnvAddArgs,
     instances: &[String],
     validate: impl Fn(&Path, &str) -> Result<()>,
-) -> Result<()> {
-    let existing =
-        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
-    if !existing.is_file() {
-        bail!("{} is not a regular registry file", path.display());
-    }
-    let existing_perms = existing.permissions();
+) -> Result<String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // Keep relative imports working while evaluating the same bytes we splice.
+    let registry = {
+        let mut snapshot = tempfile::Builder::new()
+            .prefix(".secret-manager-registry-snapshot-")
+            .suffix(".pkl")
+            .tempfile_in(parent)
+            .with_context(|| format!("creating registry snapshot in {}", parent.display()))?;
+        snapshot.write_all(current.as_bytes())?;
+        load_registry(snapshot.path())
+            .with_context(|| format!("evaluate snapshot of {}", path.display()))?
+    };
+    let scope = resolve_target_scope(&registry, args.scope.as_deref())?;
+    ensure_id_absent(&registry, &args.id)?;
+    let scope_exists = registry.scopes.contains_key(&scope);
 
     let prefixes = candidate_class_prefixes(current, path)?;
     let scopes_span = find_top_level_scopes_span(current, path)?;
@@ -565,7 +572,7 @@ fn update_and_validate_pkl_registry(
             continue;
         }
         let scope_body = render_runner_env_scope_body(
-            scope,
+            &scope,
             scope_exists,
             prefix,
             &args.id,
@@ -605,7 +612,7 @@ fn update_and_validate_pkl_registry(
         };
         let recorded = updated
             .scopes
-            .get(scope)
+            .get(&scope)
             .and_then(|s| s.encrypted.get(&args.id))
             .is_some_and(|entry| {
                 entry
@@ -636,7 +643,7 @@ fn update_and_validate_pkl_registry(
         }
         temp.persist(path)
             .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
-        return Ok(());
+        return Ok(scope);
     }
 
     Err(last_err.unwrap_or_else(|| {
@@ -2012,9 +2019,11 @@ mod tests {
         let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
         fs::copy(schema, dir.path().join("SecretRegistry.pkl")).unwrap();
         let path = dir.path().join("registry.pkl");
-        let current = "amends \"SecretRegistry.pkl\"\n";
-        let concurrent = format!("{current}// Concurrent edit\n");
-        fs::write(&path, current).unwrap();
+        let current = "amends \"SecretRegistry.pkl\"\nscopes { [\"team\"] = new EnvRegistry {} }\n";
+        let concurrent = current.replace(
+            "[\"team\"] = new EnvRegistry {}",
+            "[\"team\"] = new EnvRegistry {}\n  [\"ops\"] = new EnvRegistry {}",
+        );
         let args = RunnerEnvAddArgs {
             registry: path.clone(),
             id: "demo-token".into(),
@@ -2024,24 +2033,33 @@ mod tests {
             scope: None,
         };
 
-        let err = update_and_validate_pkl_registry(
-            &path,
-            current,
-            "default",
-            false,
-            &args,
-            &args.instances,
-            |path, candidate| {
-                validate_with_official_pkl(path, candidate)?;
-                fs::write(path, &concurrent)?;
-                Ok(())
-            },
-        )
-        .unwrap_err();
+        for edit_before_evaluation in [false, true] {
+            fs::write(&path, current).unwrap();
+            let permissions = fs::symlink_metadata(&path).unwrap().permissions();
+            if edit_before_evaluation {
+                fs::write(&path, &concurrent).unwrap();
+            }
+            let err = update_and_validate_pkl_registry(
+                &path,
+                current,
+                permissions,
+                &args,
+                &args.instances,
+                |path, candidate| {
+                    validate_with_official_pkl(path, candidate)?;
+                    fs::write(path, &concurrent)?;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
 
-        assert!(err.to_string().contains("changed during validation"));
-        assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+            assert!(
+                err.to_string().contains("changed during validation"),
+                "{err:#}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
     }
 
     #[test]

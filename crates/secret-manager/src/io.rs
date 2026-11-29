@@ -323,7 +323,9 @@ pub fn stage_and_rekey(
             .collect::<Vec<_>>();
         exec::run(
             "git",
-            std::iter::once("add").chain(paths.iter().map(String::as_str)),
+            ["--literal-pathspecs", "add", "--"]
+                .into_iter()
+                .chain(paths.iter().map(String::as_str)),
         )?;
     }
 
