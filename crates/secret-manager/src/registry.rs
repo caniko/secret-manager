@@ -506,6 +506,7 @@ fn update_and_validate_pkl_registry(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
+    let scopes_span = find_top_level_scopes_span(current, path)?;
     let prefixes = candidate_class_prefixes(current);
     if prefixes.is_empty() {
         bail!(
@@ -513,8 +514,27 @@ fn update_and_validate_pkl_registry(
             path.display()
         );
     }
+    let (header_prefixes, body_prefixes) = match &scopes_span {
+        Some(span) => (
+            extract_schema_prefixes(&current[span.decl_start..span.open_brace], &["EnvRegistry"]),
+            extract_schema_prefixes(
+                &current[span.open_brace..span.close_end],
+                &[
+                    "EnvRegistry",
+                    "EncryptedSecret",
+                    "PlainSecret",
+                    "Source",
+                    "RunnerFileEnvTarget",
+                ],
+            ),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+
     let mut last_err = None;
-    for prefix in &prefixes {
+    let mut valid: Vec<(String, String, tempfile::NamedTempFile)> = Vec::new();
+    for candidate_prefix in &prefixes {
+        let prefix = candidate_prefix.prefix.as_str();
         let scope_body = render_runner_env_scope_body(
             scope,
             scope_exists,
@@ -524,7 +544,7 @@ fn update_and_validate_pkl_registry(
             &args.env,
             instances,
         );
-        let candidate = splice_scopes_amendment(current, &scope_body, prefix, path)?;
+        let candidate = splice_scopes_amendment(current, scopes_span.as_ref(), &scope_body, prefix);
 
         let mut temp = tempfile::Builder::new()
             .prefix(".secret-manager-registry-")
@@ -566,17 +586,79 @@ fn update_and_validate_pkl_registry(
             continue;
         }
 
-        temp.persist(path)
-            .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
-        return Ok(());
+        let module_id = canonical_module_id(parent, &candidate_prefix.uri);
+        valid.push((candidate_prefix.prefix.clone(), module_id, temp));
     }
 
-    Err(last_err.unwrap_or_else(|| {
-        anyhow::anyhow!("failed to validate updated registry {}", path.display())
-    }))
+    if valid.is_empty() {
+        return Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("failed to validate updated registry {}", path.display())
+        }));
+    }
+
+    let chosen = select_unambiguous_candidate(valid, &header_prefixes, &body_prefixes, path)?;
+    chosen
+        .persist(path)
+        .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
+    Ok(())
+}
+
+fn canonical_module_id(parent: &Path, uri: &str) -> String {
+    if let Some(file_path) = uri.strip_prefix("file://") {
+        return fs::canonicalize(Path::new(file_path))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| uri.to_string());
+    }
+    if uri.contains("://") {
+        return uri.to_string();
+    }
+    fs::canonicalize(parent.join(uri))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| uri.to_string())
+}
+
+fn select_unambiguous_candidate(
+    mut valid: Vec<(String, String, tempfile::NamedTempFile)>,
+    header_prefixes: &[String],
+    body_prefixes: &[String],
+    path: &Path,
+) -> Result<tempfile::NamedTempFile> {
+    if !header_prefixes.is_empty() {
+        if header_prefixes.len() == 1
+            && let Some(pos) = valid.iter().position(|(p, _, _)| p == &header_prefixes[0])
+        {
+            return Ok(valid.swap_remove(pos).2);
+        }
+        bail!(
+            "ambiguous or mismatched SecretRegistry schema prefix in `scopes` declaration of {}; edit the registry manually",
+            path.display()
+        );
+    }
+
+    if valid.iter().all(|(_, id, _)| id == &valid[0].1) {
+        if body_prefixes.len() == 1
+            && let Some(pos) = valid.iter().position(|(p, _, _)| p == &body_prefixes[0])
+        {
+            return Ok(valid.swap_remove(pos).2);
+        }
+        return Ok(valid.swap_remove(0).2);
+    }
+
+    if body_prefixes.len() == 1
+        && let Some(pos) = valid.iter().position(|(p, _, _)| p == &body_prefixes[0])
+    {
+        return Ok(valid.swap_remove(pos).2);
+    }
+
+    bail!(
+        "ambiguous SecretRegistry schema prefix in {} (multiple schema modules validated); edit the registry manually",
+        path.display()
+    )
 }
 
 struct ScopesSpan {
+    /// Byte offset of the `scopes` keyword starting the top-level declaration.
+    decl_start: usize,
     /// Byte offset of the first `{` of the top-level `scopes` block.
     open_brace: usize,
     /// Byte offset immediately after the last closing `}` (including chained `{ ... }`).
@@ -594,11 +676,11 @@ struct ScopesSpan {
 /// `scopes` definitions, or append `scopes { ... }` when inheriting `scopes`.
 fn splice_scopes_amendment(
     current: &str,
+    span: Option<&ScopesSpan>,
     scope_body: &str,
     class_prefix: &str,
-    path: &Path,
-) -> Result<String> {
-    if let Some(span) = find_top_level_scopes_span(current, path)? {
+) -> String {
+    if let Some(span) = span {
         let mut out = String::with_capacity(current.len() + scope_body.len() + 128);
         if span.is_amendment_block {
             out.push_str(&current[..span.open_brace]);
@@ -621,7 +703,7 @@ fn splice_scopes_amendment(
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        return Ok(out);
+        return out;
     }
 
     let mut out = current.to_string();
@@ -631,7 +713,7 @@ fn splice_scopes_amendment(
     out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes {\n");
     out.push_str(scope_body);
     out.push_str("}\n");
-    Ok(out)
+    out
 }
 
 /// Strip Pkl `//` line comments and `/* ... */` block comments outside string
@@ -741,6 +823,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     let mut depth: usize = 0;
     let mut line_start = true;
     let mut in_scopes = false;
+    let mut decl_start: Option<usize> = None;
     let mut equals_pos: Option<usize> = None;
     let mut needs_mapping_type = false;
     let mut first_open_brace: Option<usize> = None;
@@ -767,33 +850,14 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
         }
         // Skip string literals (single-line and triple-quoted).
         if bytes[i] == b'"' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                i += 3;
-                while i + 2 < bytes.len()
-                    && !(bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"')
-                {
-                    i += 1;
-                }
-                i = (i + 3).min(bytes.len());
-            } else {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
+            i = skip_pkl_string(bytes, i);
             line_start = false;
             continue;
         }
 
         if depth == 0
-            && let (Some(open_brace), Some(close_end)) = (first_open_brace, last_scopes_close)
+            && let (Some(decl_start), Some(open_brace), Some(close_end)) =
+                (decl_start, first_open_brace, last_scopes_close)
         {
             if bytes[i].is_ascii_whitespace() {
                 if bytes[i] == b'\n' {
@@ -812,6 +876,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 continue;
             }
             return Ok(Some(ScopesSpan {
+                decl_start,
                 open_brace,
                 close_end,
                 is_amendment_block: equals_pos.is_none(),
@@ -837,6 +902,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 });
                 if next_ok {
                     in_scopes = true;
+                    decl_start = Some(i);
                     equals_pos = None;
                     first_open_brace = None;
                     scopes_body_started = false;
@@ -894,8 +960,9 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
         );
     }
 
-    Ok(match (first_open_brace, last_scopes_close) {
-        (Some(open_brace), Some(close_end)) => Some(ScopesSpan {
+    Ok(match (decl_start, first_open_brace, last_scopes_close) {
+        (Some(decl_start), Some(open_brace), Some(close_end)) => Some(ScopesSpan {
+            decl_start,
             open_brace,
             close_end,
             is_amendment_block: equals_pos.is_none(),
@@ -903,6 +970,107 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
         }),
         _ => None,
     })
+}
+
+fn skip_pkl_string(bytes: &[u8], start: usize) -> usize {
+    if start + 2 < bytes.len()
+        && bytes[start] == b'"'
+        && bytes[start + 1] == b'"'
+        && bytes[start + 2] == b'"'
+    {
+        let mut i = start + 3;
+        while i + 2 < bytes.len()
+            && !(bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"')
+        {
+            i += 1;
+        }
+        return (i + 3).min(bytes.len());
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            i += 1;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Extract distinct schema class prefixes (`"<Alias>."` or `""`) referenced
+/// alongside any of `class_names` in a Pkl source slice (ignoring comments and
+/// string literals).
+fn extract_schema_prefixes(segment: &str, class_names: &[&str]) -> Vec<String> {
+    #[derive(PartialEq, Eq)]
+    enum Tok<'a> {
+        Ident(&'a str),
+        Dot,
+        Other,
+    }
+
+    let stripped = strip_pkl_comments(segment);
+    let bytes = stripped.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = skip_pkl_string(bytes, i);
+            tokens.push(Tok::Other);
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'.' {
+            tokens.push(Tok::Dot);
+            i += 1;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(Tok::Ident(&stripped[start..i]));
+            continue;
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        tokens.push(Tok::Other);
+    }
+
+    let mut prefixes = Vec::new();
+    let mut push_unique = |prefix: String| {
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    };
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Tok::Ident(name) = tok else { continue };
+        if !class_names.contains(name) {
+            continue;
+        }
+        if tokens.get(idx + 1) == Some(&Tok::Dot) {
+            continue;
+        }
+        if idx >= 2
+            && tokens[idx - 1] == Tok::Dot
+            && let Tok::Ident(alias) = tokens[idx - 2]
+            && (idx < 3 || tokens[idx - 3] != Tok::Dot)
+        {
+            push_unique(format!("{alias}."));
+        } else if idx == 0 || tokens[idx - 1] != Tok::Dot {
+            push_unique(String::new());
+        }
+    }
+
+    prefixes
 }
 
 fn is_pkl_ident(s: &str) -> bool {
@@ -913,22 +1081,17 @@ fn is_pkl_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn has_module_inheritance(stripped: &str) -> bool {
+struct CandidatePrefix {
+    prefix: String,
+    uri: String,
+}
+
+fn module_inheritance_uri(stripped: &str) -> Option<String> {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
+            i = skip_pkl_string(bytes, i);
             continue;
         }
         let at_word_start =
@@ -947,43 +1110,44 @@ fn has_module_inheritance(stripped: &str) -> bool {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'"' {
-                return true;
+                let uri_start = j + 1;
+                j = uri_start;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                    } else if bytes[j] == b'"' {
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(stripped[uri_start..j].to_string());
             }
         }
         let ch = stripped[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
-    false
+    None
 }
 
 /// Collect candidate Pkl class prefixes to try via Pkl validation: every
 /// imported module alias (`import "..." as <Alias>` or implicit basename alias
 /// `import ".../Name.pkl"`), followed by `""` (unqualified inherited classes)
 /// only when the registry declares `amends` or `extends`.
-fn candidate_class_prefixes(current: &str) -> Vec<String> {
+fn candidate_class_prefixes(current: &str) -> Vec<CandidatePrefix> {
     let stripped = strip_pkl_comments(current);
     let bytes = stripped.as_bytes();
-    let mut prefixes = Vec::new();
-    let mut push_unique = |prefix: String| {
-        if !prefixes.contains(&prefix) {
-            prefixes.push(prefix);
+    let mut prefixes: Vec<CandidatePrefix> = Vec::new();
+    let mut push_unique = |prefix: String, uri: String| {
+        if !prefixes.iter().any(|c| c.prefix == prefix) {
+            prefixes.push(CandidatePrefix { prefix, uri });
         }
     };
 
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
+            i = skip_pkl_string(bytes, i);
             continue;
         }
         let at_word_start =
@@ -1034,14 +1198,14 @@ fn candidate_class_prefixes(current: &str) -> Vec<String> {
                     }
                     let alias = &stripped[alias_start..j];
                     if is_pkl_ident(alias) {
-                        push_unique(format!("{alias}."));
+                        push_unique(format!("{alias}."), uri.to_string());
                     }
                 } else {
                     // Implicit Pkl import alias: filename stem without `.pkl`.
                     let file_part = uri.rsplit('/').next().unwrap_or(uri);
                     let stem = file_part.strip_suffix(".pkl").unwrap_or(file_part);
                     if is_pkl_ident(stem) {
-                        push_unique(format!("{stem}."));
+                        push_unique(format!("{stem}."), uri.to_string());
                     }
                 }
                 i = j;
@@ -1052,8 +1216,8 @@ fn candidate_class_prefixes(current: &str) -> Vec<String> {
         i += ch.len_utf8();
     }
 
-    if has_module_inheritance(&stripped) {
-        push_unique(String::new());
+    if let Some(uri) = module_inheritance_uri(&stripped) {
+        push_unique(String::new(), uri);
     }
     prefixes
 }
@@ -1775,32 +1939,33 @@ mod tests {
         assert!(loaded.scopes["team"].encrypted.contains_key("demo-token"));
 
         // URI, multiline, custom-alias, and implicit imports must detect aliases accurately.
+        let prefixes_of = |src: &str| -> Vec<String> {
+            candidate_class_prefixes(src)
+                .into_iter()
+                .map(|c| c.prefix)
+                .collect()
+        };
         assert_eq!(
-            candidate_class_prefixes("import \"package://example.com/SecretRegistry.pkl\" as S\n"),
+            prefixes_of("import \"package://example.com/SecretRegistry.pkl\" as S\n"),
             vec!["S."]
         );
         assert_eq!(
-            candidate_class_prefixes(
-                "import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"
-            ),
+            prefixes_of("import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"),
             vec!["S."]
         );
         assert_eq!(
-            candidate_class_prefixes("import \"SecretRegistry.pkl\" as\n  S\n"),
+            prefixes_of("import \"SecretRegistry.pkl\" as\n  S\n"),
             vec!["S."]
         );
         assert_eq!(
-            candidate_class_prefixes("import\"SecretRegistry.pkl\"as\n  Registry\n"),
+            prefixes_of("import\"SecretRegistry.pkl\"as\n  Registry\n"),
             vec!["Registry."]
         );
         assert_eq!(
-            candidate_class_prefixes("import \"SecretRegistry.pkl\"\n"),
+            prefixes_of("import \"SecretRegistry.pkl\"\n"),
             vec!["SecretRegistry."]
         );
-        assert_eq!(
-            candidate_class_prefixes("amends \"SecretRegistry.pkl\"\n"),
-            vec![""]
-        );
+        assert_eq!(prefixes_of("amends \"SecretRegistry.pkl\"\n"), vec![""]);
         assert!(
             find_top_level_scopes_span(
                 "scopes/* note */ {\n  [\"team\"] = new EnvRegistry {}\n}\n",
@@ -1822,6 +1987,57 @@ mod tests {
         fs::write(&tracked, "").unwrap();
         let lock = registry_lock_path(&tracked).unwrap();
         assert!(lock.starts_with(repo.join(".git").canonicalize().unwrap()));
+
+        // Two imported schema modules: disambiguate using the alias declared by `scopes`.
+        let two_dir = dir.path().join("two-schemas");
+        fs::create_dir_all(&two_dir).unwrap();
+        fs::copy(&schema, two_dir.join("SecretRegistry.pkl")).unwrap();
+        fs::copy(&schema, two_dir.join("OtherSchema.pkl")).unwrap();
+        let two_reg = two_dir.join("registry.pkl");
+        fs::write(
+            &two_reg,
+            "import \"OtherSchema.pkl\" as Other\n\
+             import \"SecretRegistry.pkl\" as Registry\n\n\
+             scopes: Mapping<String, Registry.EnvRegistry> = new {\n  \
+               [\"team\"] = new Registry.EnvRegistry {}\n\
+             }\n",
+        )
+        .unwrap();
+        RunnerEnvAddArgs {
+            registry: two_reg.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap();
+        let two_updated = fs::read_to_string(&two_reg).unwrap();
+        assert!(two_updated.contains("new Registry.EncryptedSecret"));
+        assert!(!two_updated.contains("new Other.EncryptedSecret"));
+
+        // Two imported schema modules with an untyped empty `scopes`: refuse without modifying.
+        let ambig_reg = two_dir.join("ambiguous.pkl");
+        let ambig_orig = "import \"OtherSchema.pkl\" as Other\n\
+                          import \"SecretRegistry.pkl\" as Registry\n\n\
+                          scopes = new Mapping {}\n";
+        fs::write(&ambig_reg, ambig_orig).unwrap();
+        let err = RunnerEnvAddArgs {
+            registry: ambig_reg.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "unexpected err: {err:#}"
+        );
+        assert_eq!(fs::read_to_string(&ambig_reg).unwrap(), ambig_orig);
     }
 
     #[test]
