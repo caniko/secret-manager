@@ -638,6 +638,7 @@
         && !(isUnderBase rawSecretsMountPoint pathStr);
       guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and `path` must not be inside them (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
       installAsService = (config.systemd.sysusers.enable or false) || (config.services.userborn.enable or false);
+      secretEnabled = (config.age.enable or true) && (config.age.secrets.${secretName}.enable or true);
       preflightName = "secret-manager-preflight-${secretName}";
       # Activation dependencies only order snippets; abort the script to stop installation.
       preflight = ''
@@ -658,7 +659,7 @@
         // {
           path = assert lib.assertMsg safeFromAgenix guardMsg; pathStr;
         };
-      system.activationScripts = lib.mkIf (!installAsService) {
+      system.activationScripts = lib.mkIf (secretEnabled && !installAsService) {
         ${preflightName} = {
           deps = ["specialfs"];
           text = preflight;
@@ -668,17 +669,29 @@
       systemd =
         dirTmpfilesConfig
         // {
-          services = lib.mkIf installAsService {
+          services = lib.mkIf (secretEnabled && installAsService) {
             agenix-install-secrets.preStart = lib.mkBefore preflight;
           };
         };
     };
+    normPathStr = normalizeRuntimeAbsPath pathStr;
+    normDirStr =
+      if normPathStr == null
+      then null
+      else builtins.dirOf normPathStr;
   in
     assert lib.assertMsg (source != null)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): `source` (rekeyFile) is required";
     assert lib.assertMsg (isCanonicalAbsPath pathStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
-    assert lib.assertMsg (dirStr != "/" && pathStr != "/run/secret-manager" && dirStr != "/run/secret-manager")
+    assert lib.assertMsg (
+      dirStr
+      != "/"
+      && normPathStr != null
+      && normDirStr != "/"
+      && normPathStr != "/run/secret-manager"
+      && normDirStr != "/run/secret-manager"
+    )
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not target a top-level path, `/run/secret-manager`, or one of its direct children";
     # Agenix interpolates this path into a double-quoted activation script argument.
     assert lib.assertMsg (builtins.match "/[A-Za-z0-9._/@:+-]+" pathStr != null)

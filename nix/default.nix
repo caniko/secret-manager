@@ -462,9 +462,12 @@ nix-manager-core.lib.mkManagerOutputs {
           // overrides))).success;
       directoryTargetsBlocked = builtins.all (path: rejectsRuntimeSecret {inherit path;}) [
         "/run"
+        "/var/run"
         "/tmp"
         "/run/secret-manager"
         "/run/secret-manager/onlydir"
+        "/var/run/secret-manager"
+        "/var/run/secret-manager/work"
       ];
       unsafeAccountsBlocked = builtins.all (
         field: builtins.all (value: rejectsRuntimeSecret {${field} = value;}) ["$USER" "-R"]
@@ -653,27 +656,70 @@ nix-manager-core.lib.mkManagerOutputs {
               config.age.secretsMountPoint = "/var/run/../dev/shm/agenix.d";
             }).age.secrets.bad-dotdot-mount.path).success;
       runtimeDefaultEval = runtimeDefault.module {config = {};};
-      evalRuntimePreflight = sysusers:
+      evalRuntimePreflight = {
+        sysusers,
+        ageEnable ? true,
+        secretEnable ? true,
+      }:
         (import (pkgs.path + "/nixos/lib/eval-config.nix") {
           inherit pkgs;
           system = null;
           modules = [
             runtimeDefault.module
             ({config, ...}: {
-              options.age.secrets = lib.mkOption {type = lib.types.attrsOf lib.types.raw;};
-              config = {
-                systemd.sysusers.enable = sysusers;
-                system.activationScripts.agenixInstall = lib.mkIf (!sysusers) {
-                  deps = ["specialfs"];
-                  text = "true";
+              options.age = {
+                enable = lib.mkOption {
+                  type = lib.types.bool;
+                  default = ageEnable;
                 };
-                systemd.services.agenix-install-secrets.preStart = lib.mkIf sysusers "echo existing-pre-start";
+                secrets = lib.mkOption {
+                  type = lib.types.attrsOf (lib.types.submodule {
+                    freeformType = lib.types.attrsOf lib.types.anything;
+                    options.enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = true;
+                    };
+                  });
+                };
+              };
+              config = {
+                age.secrets.nexus-token.enable = secretEnable;
+                systemd.sysusers.enable = sysusers;
+                system.activationScripts = lib.mkIf (ageEnable && secretEnable && !sysusers) {
+                  agenixInstall = {
+                    deps = ["specialfs"];
+                    text = "true";
+                  };
+                };
+                systemd.services = lib.mkIf (ageEnable && secretEnable && sysusers) {
+                  agenix-install-secrets.preStart = "echo existing-pre-start";
+                };
               };
             })
           ];
         }).config;
-      activationPreflight = (evalRuntimePreflight false).system.activationScripts;
-      servicePreStart = (evalRuntimePreflight true).systemd.services.agenix-install-secrets.preStart;
+      activationPreflight = (evalRuntimePreflight {sysusers = false;}).system.activationScripts;
+      servicePreStart = (evalRuntimePreflight {sysusers = true;}).systemd.services.agenix-install-secrets.preStart;
+      disabledSecretClassic =
+        (evalRuntimePreflight {
+          sysusers = false;
+          secretEnable = false;
+        }).system.activationScripts;
+      disabledSecretSysusers =
+        (evalRuntimePreflight {
+          sysusers = true;
+          secretEnable = false;
+        }).systemd.services;
+      disabledAgeClassic =
+        (evalRuntimePreflight {
+          sysusers = false;
+          ageEnable = false;
+        }).system.activationScripts;
+      disabledAgeSysusers =
+        (evalRuntimePreflight {
+          sysusers = true;
+          ageEnable = false;
+        }).systemd.services;
       preflightName = "secret-manager-preflight-nexus-token";
       directoryTest = ''[ -d "/run/nexus/token" ]'';
       runtimeManagedDirEval = runtimeManagedDir.module {config = {};};
@@ -719,6 +765,12 @@ nix-manager-core.lib.mkManagerOutputs {
       assert lib.hasInfix directoryTest activationPreflight.${preflightName}.text;
       assert lib.hasPrefix activationPreflight.${preflightName}.text servicePreStart;
       assert lib.hasInfix "echo existing-pre-start" servicePreStart;
+      assert !(disabledSecretClassic ? ${preflightName});
+      assert !(disabledSecretClassic ? agenixInstall);
+      assert !(disabledSecretSysusers ? agenix-install-secrets);
+      assert !(disabledAgeClassic ? ${preflightName});
+      assert !(disabledAgeClassic ? agenixInstall);
+      assert !(disabledAgeSysusers ? agenix-install-secrets);
       assert runtimeManagedDirEval.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/secret-manager/nexus".d
       == {
         mode = "0710";
