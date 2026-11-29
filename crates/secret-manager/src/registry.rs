@@ -514,26 +514,35 @@ fn update_and_validate_pkl_registry(
             path.display()
         );
     }
-    let (header_prefixes, body_prefixes) = match &scopes_span {
-        Some(span) => (
-            extract_schema_prefixes(&current[span.decl_start..span.open_brace], &["EnvRegistry"]),
-            extract_schema_prefixes(
-                &current[span.open_brace..span.close_end],
-                &[
-                    "EnvRegistry",
-                    "EncryptedSecret",
-                    "PlainSecret",
-                    "Source",
-                    "RunnerFileEnvTarget",
-                ],
-            ),
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
+
+    // Filter candidate prefixes to those whose target module actually defines
+    // SecretRegistry's schema classes (`EnvRegistry` and `EncryptedSecret` with
+    // their schema defaults), and refuse if more than one distinct schema
+    // module is referenced: `pklr` does not enforce official Pkl's nominal
+    // module identity across property type annotations and initializers.
+    let schema_prefixes: Vec<(String, &CandidatePrefix)> = prefixes
+        .iter()
+        .filter(|c| probe_defines_secret_registry_schema(parent, c))
+        .map(|c| (canonical_module_id(parent, &c.uri), c))
+        .collect();
+    if schema_prefixes.is_empty() {
+        bail!(
+            "cannot determine SecretRegistry schema module in {}; edit the registry manually",
+            path.display()
+        );
+    }
+    if !schema_prefixes
+        .iter()
+        .all(|(id, _)| id == &schema_prefixes[0].0)
+    {
+        bail!(
+            "ambiguous SecretRegistry schema in {} (multiple distinct schema modules referenced); edit the registry manually",
+            path.display()
+        );
+    }
 
     let mut last_err = None;
-    let mut valid: Vec<(String, String, tempfile::NamedTempFile)> = Vec::new();
-    for candidate_prefix in &prefixes {
+    for (_, candidate_prefix) in &schema_prefixes {
         let prefix = candidate_prefix.prefix.as_str();
         let scope_body = render_runner_env_scope_body(
             scope,
@@ -586,21 +595,14 @@ fn update_and_validate_pkl_registry(
             continue;
         }
 
-        let module_id = canonical_module_id(parent, &candidate_prefix.uri);
-        valid.push((candidate_prefix.prefix.clone(), module_id, temp));
+        temp.persist(path)
+            .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
+        return Ok(());
     }
 
-    if valid.is_empty() {
-        return Err(last_err.unwrap_or_else(|| {
-            anyhow::anyhow!("failed to validate updated registry {}", path.display())
-        }));
-    }
-
-    let chosen = select_unambiguous_candidate(valid, &header_prefixes, &body_prefixes, path)?;
-    chosen
-        .persist(path)
-        .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("failed to validate updated registry {}", path.display())
+    }))
 }
 
 fn canonical_module_id(parent: &Path, uri: &str) -> String {
@@ -617,42 +619,67 @@ fn canonical_module_id(parent: &Path, uri: &str) -> String {
         .unwrap_or_else(|_| uri.to_string())
 }
 
-fn select_unambiguous_candidate(
-    mut valid: Vec<(String, String, tempfile::NamedTempFile)>,
-    header_prefixes: &[String],
-    body_prefixes: &[String],
-    path: &Path,
-) -> Result<tempfile::NamedTempFile> {
-    if !header_prefixes.is_empty() {
-        if header_prefixes.len() == 1
-            && let Some(pos) = valid.iter().position(|(p, _, _)| p == &header_prefixes[0])
-        {
-            return Ok(valid.swap_remove(pos).2);
-        }
-        bail!(
-            "ambiguous or mismatched SecretRegistry schema prefix in `scopes` declaration of {}; edit the registry manually",
-            path.display()
-        );
+fn probe_defines_secret_registry_schema(parent: &Path, candidate: &CandidatePrefix) -> bool {
+    let uri = &candidate.uri;
+    let probe = if candidate.prefix.is_empty() {
+        format!(
+            "amends \"{uri}\"\n\
+             scopes {{\n  \
+               [\"e\"] = new EnvRegistry {{}}\n  \
+               [\"s\"] = new EnvRegistry {{\n    \
+                 encrypted {{\n      \
+                   [\"p\"] = new EncryptedSecret {{\n        \
+                     source = new Source {{ kind = \"module\"; name = \"p\"; relative = \"p.age\" }}\n      \
+                   }}\n    \
+                 }}\n  \
+               }}\n\
+             }}\n"
+        )
+    } else {
+        format!(
+            "import \"{uri}\" as Probe\n\
+             scopes = new Mapping {{\n  \
+               [\"e\"] = new Probe.EnvRegistry {{}}\n  \
+               [\"s\"] = new Probe.EnvRegistry {{\n    \
+                 encrypted = new Mapping {{\n      \
+                   [\"p\"] = new Probe.EncryptedSecret {{\n        \
+                     source = new Probe.Source {{ kind = \"module\"; name = \"p\"; relative = \"p.age\" }}\n      \
+                   }}\n    \
+                 }}\n  \
+               }}\n\
+             }}\n"
+        )
+    };
+    let Ok(mut temp) = tempfile::Builder::new()
+        .prefix(".secret-manager-probe-")
+        .suffix(".pkl")
+        .tempfile_in(parent)
+    else {
+        return false;
+    };
+    if temp.write_all(probe.as_bytes()).is_err() {
+        return false;
     }
-
-    if valid.iter().all(|(_, id, _)| id == &valid[0].1) {
-        if body_prefixes.len() == 1
-            && let Some(pos) = valid.iter().position(|(p, _, _)| p == &body_prefixes[0])
-        {
-            return Ok(valid.swap_remove(pos).2);
-        }
-        return Ok(valid.swap_remove(0).2);
-    }
-
-    bail!(
-        "ambiguous SecretRegistry schema prefix in {} (multiple schema modules validated without an explicit `scopes` type); edit the registry manually",
-        path.display()
-    )
+    let Ok(val) = pkl::load_sync::<serde_json::Value>(temp.path()) else {
+        return false;
+    };
+    let Some(scopes) = val.get("scopes").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let has_env_defaults = scopes
+        .get("e")
+        .and_then(|v| v.as_object())
+        .is_some_and(|env| env.contains_key("encrypted") && env.contains_key("plain"));
+    let has_secret_defaults = scopes
+        .get("s")
+        .and_then(|v| v.get("encrypted"))
+        .and_then(|v| v.get("p"))
+        .and_then(|v| v.as_object())
+        .is_some_and(|sec| sec.contains_key("env") && sec.contains_key("runnerFileEnv"));
+    has_env_defaults && has_secret_defaults
 }
 
 struct ScopesSpan {
-    /// Byte offset of the `scopes` keyword starting the top-level declaration.
-    decl_start: usize,
     /// Byte offset of the first `{` of the top-level `scopes` block.
     open_brace: usize,
     /// Byte offset immediately after the last closing `}` (including chained `{ ... }`).
@@ -817,7 +844,6 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     let mut depth: usize = 0;
     let mut line_start = true;
     let mut in_scopes = false;
-    let mut decl_start: Option<usize> = None;
     let mut equals_pos: Option<usize> = None;
     let mut needs_mapping_type = false;
     let mut first_open_brace: Option<usize> = None;
@@ -850,8 +876,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
         }
 
         if depth == 0
-            && let (Some(decl_start), Some(open_brace), Some(close_end)) =
-                (decl_start, first_open_brace, last_scopes_close)
+            && let (Some(open_brace), Some(close_end)) = (first_open_brace, last_scopes_close)
         {
             if bytes[i].is_ascii_whitespace() {
                 if bytes[i] == b'\n' {
@@ -870,7 +895,6 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 continue;
             }
             return Ok(Some(ScopesSpan {
-                decl_start,
                 open_brace,
                 close_end,
                 is_amendment_block: equals_pos.is_none(),
@@ -896,7 +920,6 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 });
                 if next_ok {
                     in_scopes = true;
-                    decl_start = Some(i);
                     equals_pos = None;
                     first_open_brace = None;
                     scopes_body_started = false;
@@ -954,9 +977,8 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
         );
     }
 
-    Ok(match (decl_start, first_open_brace, last_scopes_close) {
-        (Some(decl_start), Some(open_brace), Some(close_end)) => Some(ScopesSpan {
-            decl_start,
+    Ok(match (first_open_brace, last_scopes_close) {
+        (Some(open_brace), Some(close_end)) => Some(ScopesSpan {
             open_brace,
             close_end,
             is_amendment_block: equals_pos.is_none(),
@@ -992,79 +1014,6 @@ fn skip_pkl_string(bytes: &[u8], start: usize) -> usize {
         }
     }
     i
-}
-
-/// Extract distinct schema class prefixes (`"<Alias>."` or `""`) referenced
-/// alongside any of `class_names` in a Pkl source slice (ignoring comments and
-/// string literals).
-fn extract_schema_prefixes(segment: &str, class_names: &[&str]) -> Vec<String> {
-    #[derive(PartialEq, Eq)]
-    enum Tok<'a> {
-        Ident(&'a str),
-        Dot,
-        Other,
-    }
-
-    let stripped = strip_pkl_comments(segment);
-    let bytes = stripped.as_bytes();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            i = skip_pkl_string(bytes, i);
-            tokens.push(Tok::Other);
-            continue;
-        }
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'.' {
-            tokens.push(Tok::Dot);
-            i += 1;
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            tokens.push(Tok::Ident(&stripped[start..i]));
-            continue;
-        }
-        let ch = stripped[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        tokens.push(Tok::Other);
-    }
-
-    let mut prefixes = Vec::new();
-    let mut push_unique = |prefix: String| {
-        if !prefixes.contains(&prefix) {
-            prefixes.push(prefix);
-        }
-    };
-
-    for (idx, tok) in tokens.iter().enumerate() {
-        let Tok::Ident(name) = tok else { continue };
-        if !class_names.contains(name) {
-            continue;
-        }
-        if tokens.get(idx + 1) == Some(&Tok::Dot) {
-            continue;
-        }
-        if idx >= 2
-            && tokens[idx - 1] == Tok::Dot
-            && let Tok::Ident(alias) = tokens[idx - 2]
-            && (idx < 3 || tokens[idx - 3] != Tok::Dot)
-        {
-            push_unique(format!("{alias}."));
-        } else if idx == 0 || tokens[idx - 1] != Tok::Dot {
-            push_unique(String::new());
-        }
-    }
-
-    prefixes
 }
 
 fn is_pkl_ident(s: &str) -> bool {
@@ -1147,9 +1096,8 @@ fn candidate_class_prefixes(current: &str) -> Vec<CandidatePrefix> {
         let at_word_start =
             i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         let rest = &stripped[i..];
-        let kw_len = if at_word_start && rest.starts_with("import*") {
-            Some("import*".len())
-        } else if at_word_start && rest.starts_with("import") {
+        let kw_len = if at_word_start && rest.starts_with("import") && !rest.starts_with("import*")
+        {
             Some("import".len())
         } else {
             None
@@ -1982,85 +1930,62 @@ mod tests {
         let lock = registry_lock_path(&tracked).unwrap();
         assert!(lock.starts_with(repo.join(".git").canonicalize().unwrap()));
 
-        // Two imported schema modules: disambiguate using the alias declared by `scopes`.
+        // Multiple distinct schema modules imported: refuse cleanly without modifying,
+        // regardless of type annotations, initializers, or body locals.
         let two_dir = dir.path().join("two-schemas");
         fs::create_dir_all(&two_dir).unwrap();
         fs::copy(&schema, two_dir.join("SecretRegistry.pkl")).unwrap();
         fs::copy(&schema, two_dir.join("OtherSchema.pkl")).unwrap();
-        let two_reg = two_dir.join("registry.pkl");
-        fs::write(
-            &two_reg,
-            "import \"OtherSchema.pkl\" as Other\n\
-             import \"SecretRegistry.pkl\" as Registry\n\n\
-             scopes: Mapping<String, Registry.EnvRegistry> = new {\n  \
-               [\"team\"] = new Registry.EnvRegistry {}\n\
-             }\n",
-        )
-        .unwrap();
-        RunnerEnvAddArgs {
-            registry: two_reg.clone(),
-            id: "demo-token".to_string(),
-            secret: "age/secrets/demo.age".to_string(),
-            env: "DEMO_TOKEN_FILE".to_string(),
-            scope: Some("team".to_string()),
-            instances: vec!["runnerA".to_string()],
+        for (name, src) in [
+            (
+                "annotated.pkl",
+                "import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Registry.EnvRegistry> = new {\n  \
+                   [\"team\"] = new Registry.EnvRegistry {}\n\
+                 }\n",
+            ),
+            (
+                "ambiguous.pkl",
+                "import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes = new Mapping {}\n",
+            ),
+            (
+                "body-ambiguous.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as Other\n\n\
+                 typealias Scope = Registry.EnvRegistry\n\
+                 scopes: Mapping<String, Scope> = new {\n  \
+                   local unused = new Other.EnvRegistry {}\n\
+                 }\n",
+            ),
+            (
+                "rhs-mismatch.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as Other\n\n\
+                 typealias Scope = Registry.EnvRegistry\n\
+                 scopes: Mapping<String, Scope> = new Mapping<String, Other.EnvRegistry> {}\n",
+            ),
+        ] {
+            let reg = two_dir.join(name);
+            fs::write(&reg, src).unwrap();
+            let err = RunnerEnvAddArgs {
+                registry: reg.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/demo.age".to_string(),
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("team".to_string()),
+                instances: vec!["runnerA".to_string()],
+            }
+            .run()
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("ambiguous"),
+                "{name}: unexpected err: {err:#}"
+            );
+            assert_eq!(fs::read_to_string(&reg).unwrap(), src);
         }
-        .run()
-        .unwrap();
-        let two_updated = fs::read_to_string(&two_reg).unwrap();
-        assert!(two_updated.contains("new Registry.EncryptedSecret"));
-        assert!(!two_updated.contains("new Other.EncryptedSecret"));
-
-        // Two imported schema modules with an untyped empty `scopes`: refuse without modifying.
-        let ambig_reg = two_dir.join("ambiguous.pkl");
-        let ambig_orig = "import \"OtherSchema.pkl\" as Other\n\
-                          import \"SecretRegistry.pkl\" as Registry\n\n\
-                          scopes = new Mapping {}\n";
-        fs::write(&ambig_reg, ambig_orig).unwrap();
-        let err = RunnerEnvAddArgs {
-            registry: ambig_reg.clone(),
-            id: "demo-token".to_string(),
-            secret: "age/secrets/demo.age".to_string(),
-            env: "DEMO_TOKEN_FILE".to_string(),
-            scope: Some("team".to_string()),
-            instances: vec!["runnerA".to_string()],
-        }
-        .run()
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("ambiguous"),
-            "unexpected err: {err:#}"
-        );
-        assert_eq!(fs::read_to_string(&ambig_reg).unwrap(), ambig_orig);
-
-        // Two imported schema modules where `scopes` uses a typealias and the body
-        // references the other schema in a local binding: must refuse without modifying.
-        let body_ambig_reg = two_dir.join("body-ambiguous.pkl");
-        let body_ambig_orig = "import \"SecretRegistry.pkl\" as Registry\n\
-                               import \"OtherSchema.pkl\" as Other\n\n\
-                               typealias Scope = Registry.EnvRegistry\n\
-                               scopes: Mapping<String, Scope> = new {\n  \
-                                 local unused = new Other.EnvRegistry {}\n\
-                               }\n";
-        fs::write(&body_ambig_reg, body_ambig_orig).unwrap();
-        let err = RunnerEnvAddArgs {
-            registry: body_ambig_reg.clone(),
-            id: "demo-token".to_string(),
-            secret: "age/secrets/demo.age".to_string(),
-            env: "DEMO_TOKEN_FILE".to_string(),
-            scope: Some("team".to_string()),
-            instances: vec!["runnerA".to_string()],
-        }
-        .run()
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("ambiguous"),
-            "unexpected err: {err:#}"
-        );
-        assert_eq!(
-            fs::read_to_string(&body_ambig_reg).unwrap(),
-            body_ambig_orig
-        );
     }
 
     #[test]
