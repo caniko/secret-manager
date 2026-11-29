@@ -889,10 +889,10 @@ fn has_local_or_abstract_modifier_before(cleaned: &str, class_pos: usize) -> boo
             k -= 1;
         }
         let end = k;
-        while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+        while k > 0 && !is_ident_boundary_byte(bytes.get(k - 1)) {
             k -= 1;
         }
-        if k == end {
+        if k == end || (k > 0 && matches!(bytes[k - 1], b'.' | b'`')) {
             return false;
         }
         match &cleaned[k..end] {
@@ -2737,6 +2737,34 @@ mod tests {
             "local class RunnerFileEnvTarget",
         );
         fs::write(two_dir.join("ParentLocalClass.pkl"), local_class_schema).unwrap();
+        // A preceding `$local` identifier must not be mistaken for a `local` modifier
+        // on the following public `class RunnerFileEnvTarget`.
+        let dollar_local_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local $local = \"ok\"\nlocal marker = $local\nclass RunnerFileEnvTarget",
+        );
+        fs::write(two_dir.join("ParentDollarLocal.pkl"), dollar_local_schema).unwrap();
+        let dollar_child = two_dir.join("child-dollar-local.pkl");
+        fs::write(
+            &dollar_child,
+            "amends \"ParentDollarLocal.pkl\"\nscopes {\n  [\"team\"] = new EnvRegistry {}\n}\n",
+        )
+        .unwrap();
+        RunnerEnvAddArgs {
+            registry: dollar_child.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap();
+        assert!(
+            load_registry(&dollar_child).unwrap().scopes["team"]
+                .encrypted
+                .contains_key("demo-token")
+        );
         for (name, src) in [
             (
                 "child-bad-inherited-scopes.pkl",
