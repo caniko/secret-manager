@@ -482,25 +482,19 @@
 
   # Generic private runtime secret-file helper for Paradigm 2 owned flakes.
   #
-  # - When `source` (rekeyFile) is provided, declares `age.secrets.${secretName}`
-  #   with `path` and `symlink = false` so agenix writes and atomically updates
-  #   a private regular file directly at `path` on every activation/rotation.
-  # - When `source` is omitted (`source == null`), copies an external runtime
-  #   file from `sourcePath` using an atomic `install` + `mv -fT` systemd
-  #   oneshot service (`RemainAfterExit = false`) paired with a `systemd.paths`
-  #   watcher (`PathChanged = sourcePath`) so rotations and consumer restarts
-  #   always replace the destination.
-  # - Managing a dedicated parent directory via tmpfiles is opt-in
-  #   (`manageDir ? false`) so existing shared directories like `/run` are never
-  #   re-permissioned.
+  # Declares `age.secrets.${secretName}` with `path` and `symlink = false` so
+  # agenix writes and atomically updates a private regular file directly at
+  # `path` on every boot, switch, and rotation (both classic activation and
+  # sysusers modes), without world-readable `0444` runner defaults.
+  #
+  # Managing a dedicated parent directory via tmpfiles is opt-in
+  # (`manageDir ? false`) so existing shared directories like `/run` are never
+  # re-permissioned.
   mkRuntimeSecretFile = {
     name,
     path,
-    source ? null,
+    source,
     secretName ? name,
-    sourcePath ? null,
-    pkgs ? null,
-    services ? [],
     generator ? null,
     algorithm ? "ed25519",
     length ? 32,
@@ -517,10 +511,6 @@
   }: let
     pathStr = toString path;
     dirStr = toString dir;
-    effectiveSourcePath =
-      if sourcePath != null
-      then toString sourcePath
-      else "/run/agenix/${secretFileName secretName}";
     effectiveDirMode =
       if dirMode != null
       then dirMode
@@ -546,7 +536,7 @@
       };
     };
 
-    ageConfig = lib.optionalAttrs (source != null) {
+    ageConfig = {
       age.secrets.${secretName} = lib.filterAttrs (_: v: v != null) ({
           name = lib.mkDefault (secretFileName secretName);
           rekeyFile = source;
@@ -561,80 +551,13 @@
           inherit settings;
         });
     };
-
-    copyUnit = "secret-manager-runtime-file-${name}";
-    copyScript = ''
-      set -eu
-      umask 077
-      dir=${lib.escapeShellArg dirStr}
-      dst=${lib.escapeShellArg pathStr}
-      src=${lib.escapeShellArg effectiveSourcePath}
-      ${lib.optionalString manageDir ''
-        ${pkgs.coreutils}/bin/install -d -m ${lib.escapeShellArg effectiveDirMode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$dir"
-      ''}
-      if [ -L "$dst" ]; then
-        echo "mkRuntimeSecretFile(${name}): refusing to replace symlink $dst" >&2
-        exit 1
-      fi
-      if [ -d "$dst" ]; then
-        echo "mkRuntimeSecretFile(${name}): refusing to replace directory $dst" >&2
-        exit 1
-      fi
-      tmp=$(${pkgs.coreutils}/bin/mktemp "$dir/.${name}.XXXXXX")
-      trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
-      ${pkgs.coreutils}/bin/install -m ${lib.escapeShellArg mode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$src" "$tmp"
-      ${pkgs.coreutils}/bin/mv -fT -- "$tmp" "$dst"
-      trap - EXIT
-    '';
-    copyServiceConfig = lib.optionalAttrs (source == null) {
-      # Refresh immediately after agenix activation swaps `/run/agenix` to a new
-      # generation (which `PathChanged` on a child path under the symlink can miss).
-      system.activationScripts.${copyUnit} = {
-        deps = ["agenix"];
-        text = ''
-          if [ -e ${lib.escapeShellArg effectiveSourcePath} ] && ${
-            if manageDir
-            then "true"
-            else "[ -d ${lib.escapeShellArg dirStr} ]"
-          }; then
-          ${copyScript}
-          fi
-        '';
-      };
-      systemd.paths.${copyUnit} = {
-        description = "Watch ${effectiveSourcePath} for ${name} secret rotations";
-        wantedBy = ["multi-user.target"];
-        pathConfig = {
-          PathChanged = effectiveSourcePath;
-          Unit = "${copyUnit}.service";
-        };
-      };
-      systemd.services =
-        {
-          ${copyUnit} = {
-            description = "Materialize private runtime secret file ${name}";
-            after = lib.optionals manageDir ["systemd-tmpfiles-setup.service"];
-            wantedBy = ["multi-user.target"] ++ map (s: "${s}.service") services;
-            before = map (s: "${s}.service") services;
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = false;
-            };
-            script = copyScript;
-          };
-        }
-        // lib.genAttrs services (_: {
-          after = ["${copyUnit}.service"];
-          requires = ["${copyUnit}.service"];
-        });
-    };
   in
+    assert lib.assertMsg (source != null)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): `source` (rekeyFile) is required";
     assert lib.assertMsg (isCanonicalAbsPath pathStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
     assert lib.assertMsg (!(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
-    assert lib.assertMsg (isCanonicalAbsPath effectiveSourcePath && !(lib.hasPrefix "${builtins.storeDir}/" effectiveSourcePath))
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): sourcePath `${effectiveSourcePath}` must be a canonical absolute runtime path, not in ${builtins.storeDir}";
     assert lib.assertMsg (isCanonicalAbsPath dirStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): dir `${dirStr}` must be a canonical absolute non-root path";
     assert lib.assertMsg (!manageDir || !(builtins.elem dirStr sharedSystemDirs))
@@ -642,17 +565,11 @@
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validMode effectiveDirMode)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string";
-    assert lib.assertMsg (source != null || (sourcePath != null && pkgs != null))
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): when `source` is omitted, pass both `sourcePath` and `pkgs` for atomic replacement"; {
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string"; {
       path = pathStr;
       dir = dirStr;
       inherit secretName tmpfilesName;
-      sourcePath =
-        if source != null
-        then pathStr
-        else effectiveSourcePath;
-      config = ageConfig // dirTmpfilesConfig // copyServiceConfig;
+      config = ageConfig // dirTmpfilesConfig;
     };
 
   # Pure path-only systemd `LoadCredential` / `%d/<name>` binding helper.

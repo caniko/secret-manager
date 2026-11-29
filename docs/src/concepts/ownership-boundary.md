@@ -23,8 +23,9 @@ mechanics from both consumer data repositories and cooperating owned flakes.
     (list or attrset), missing-file diagnostics, single-decrypt guards, and
     optional private temporary directories for dependency-consuming generators.
   - `mkRuntimeSecretFile`: private regular-file materialization via
-    `systemd.tmpfiles.settings` (`0400` file, `0700`/`0750` directory defaults)
-    without world-readable `0444` runner defaults.
+    `age.secrets` (`path`, `symlink = false`, `0400` default) with opt-in
+    dedicated directory creation via `systemd.tmpfiles.settings` (`0700`/`0750`
+    defaults), without world-readable `0444` runner defaults.
   - `mkCredentialBinding`: pure path-only systemd `LoadCredential` and
     `%d/<name>` (`$CREDENTIALS_DIRECTORY/<name>`) binding helper that rejects
     Nix store paths.

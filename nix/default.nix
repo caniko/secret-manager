@@ -343,17 +343,6 @@ nix-manager-core.lib.mkManagerOutputs {
         manageDir = true;
       };
 
-      runtimeExternalCopy = secretLib.mkRuntimeSecretFile {
-        name = "hub-token";
-        path = "/run/hub/token";
-        sourcePath = "/run/agenix/hub_token";
-        inherit pkgs;
-        owner = "root";
-        group = "hub";
-        mode = "0440";
-        services = ["hub"];
-      };
-
       cred = secretLib.mkCredentialBinding {
         name = "tokens.toml";
         path = "/run/agenix/detritus_tokens";
@@ -423,12 +412,17 @@ nix-manager-core.lib.mkManagerOutputs {
         encryptor = rageEncryptor;
         secretManager = stubSecretManager;
       };
-      runtimeExternalCopyScript = pkgs.writeText "runtime-external-copy" runtimeExternalCopy.config.systemd.services."secret-manager-runtime-file-hub-token".script;
-
       nonCanonicalPathBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-dot";
           path = "/run/./token";
+          source = "age/secrets/bad.age";
+          manageDir = true;
+        })).success;
+      sharedRootBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-root";
+          path = "/run/token";
           source = "age/secrets/bad.age";
           manageDir = true;
         })).success;
@@ -467,12 +461,8 @@ nix-manager-core.lib.mkManagerOutputs {
       assert runtimeDefault.config.age.secrets.nexus-token.owner == "nexus";
       assert !(runtimeDefault.config ? systemd);
       assert runtimeManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/nexus".d.mode == "0750";
-      assert !(runtimeExternalCopy.config ? age);
-      assert runtimeExternalCopy.config.system.activationScripts."secret-manager-runtime-file-hub-token".deps == ["agenix"];
-      assert runtimeExternalCopy.config.systemd.services."secret-manager-runtime-file-hub-token".serviceConfig.RemainAfterExit == false;
-      assert runtimeExternalCopy.config.systemd.paths."secret-manager-runtime-file-hub-token".pathConfig.PathChanged == "/run/agenix/hub_token";
-      assert runtimeExternalCopy.config.systemd.services.hub.requires == ["secret-manager-runtime-file-hub-token.service"];
       assert nonCanonicalPathBlocked;
+      assert sharedRootBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";
@@ -504,29 +494,6 @@ nix-manager-core.lib.mkManagerOutputs {
           combined=$(${lib.getExe pkgs.bash} ${pairScript} </dev/null)
           [ "$combined" = "alpha:beta" ]
           [ "$(wc -l < "$DECRYPT_LOG")" = "2" ]
-
-          # Verify mkRuntimeSecretFile external-copy script replaces on rotation and rejects directory targets
-          mkdir -p "$PWD/src" "$PWD/dst"
-          sed \
-            -e "s|/run/agenix/hub_token|$PWD/src/token|g" \
-            -e "s|/run/hub/token|$PWD/dst/token|g" \
-            -e "s|/run/hub|$PWD/dst|g" \
-            -e "s|-o [^ ]* -g [^ ]*||g" \
-            ${runtimeExternalCopyScript} > "$PWD/copy-test.sh"
-          printf 'old-secret\n' > "$PWD/src/token"
-          ${lib.getExe pkgs.bash} "$PWD/copy-test.sh"
-          [ "$(cat "$PWD/dst/token")" = "old-secret" ]
-          [ "$(stat -c '%a' "$PWD/dst/token")" = "440" ]
-          printf 'new-secret\n' > "$PWD/src/token"
-          ${lib.getExe pkgs.bash} "$PWD/copy-test.sh"
-          [ "$(cat "$PWD/dst/token")" = "new-secret" ]
-          rm -f "$PWD/dst/token"
-          mkdir -p "$PWD/dst/token"
-          if ${lib.getExe pkgs.bash} "$PWD/copy-test.sh" 2>/dev/null; then
-            echo "mkRuntimeSecretFile: accepted directory destination" >&2
-            exit 1
-          fi
-          [ -z "$(ls -A "$PWD/dst/token")" ]
 
           # Verify default app builds and references secret-manager import-token
           test -x ${defaultTokenImportApp.program}
