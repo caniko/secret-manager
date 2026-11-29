@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 
 use nix_manager_core::exec;
 
-use crate::env::{DEFAULT_HOST_SECRET_DIR, StoreEnv};
+use crate::env::{LocalEnv, StoreEnv};
 use crate::io::{
     TempDir, adopt_age_file, display_rel, encrypt_plaintext_to_age, read_plaintext,
     read_plaintext_editor_when_tty, splice_import, stage_and_rekey, validate_ident, validate_slug,
 };
 use crate::render::{
-    GeneratorSpec, LIB_BINDING, RenderedModule, TargetSpec, camel,
-    default_forgejo_ssh_key_age_name, nix_string, render_modules,
+    GeneratorSpec, RenderLayout, RenderedModule, TargetSpec, camel,
+    default_forgejo_ssh_key_age_name, nix_string, render_modules_with_layout,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -78,7 +78,8 @@ pub struct ForgejoGpgKeyPairPlan {
 pub fn run_plan(args: &CommonSourceArgs, plan: AddPlan, env: &dyn StoreEnv) -> Result<()> {
     let repo_root = std::env::current_dir()?;
     let host_dir = env.host_secret_dir();
-    let modules = render_modules(
+    let layout = env.render_layout();
+    let modules = render_modules_with_layout(
         &host_dir,
         &plan.targets,
         match &plan.source {
@@ -86,6 +87,7 @@ pub fn run_plan(args: &CommonSourceArgs, plan: AddPlan, env: &dyn StoreEnv) -> R
             SourceKind::Plaintext | SourceKind::FromAge(_) | SourceKind::Rbw { .. } => None,
         },
         args.category,
+        &layout,
     )?;
 
     if let SourceKind::Rbw { source, rotate } = &plan.source {
@@ -447,15 +449,29 @@ pub fn run_forgejo_ssh_key_plan(
     category: Option<crate::layout::Category>,
     expires: Option<&str>,
 ) -> Result<()> {
+    run_forgejo_ssh_key_plan_with_env(plan, no_stage, no_rekey, category, expires, &LocalEnv)
+}
+
+pub fn run_forgejo_ssh_key_plan_with_env(
+    plan: &ForgejoSshKeyPlan,
+    no_stage: bool,
+    no_rekey: bool,
+    category: Option<crate::layout::Category>,
+    expires: Option<&str>,
+    env: &dyn StoreEnv,
+) -> Result<()> {
     let repo_root = std::env::current_dir()?;
+    let host_dir = env.host_secret_dir();
+    let layout = env.render_layout();
     let generator = GeneratorSpec::SshKey {
         algorithm: "ed25519".to_string(),
     };
-    let module = render_modules(
-        Path::new(DEFAULT_HOST_SECRET_DIR),
+    let module = render_modules_with_layout(
+        &host_dir,
         std::slice::from_ref(&plan.target),
         Some(&generator),
         category,
+        &layout,
     )?
     .into_iter()
     .next()
@@ -468,7 +484,7 @@ pub fn run_forgejo_ssh_key_plan(
 
     if module_existed {
         let existing = fs::read_to_string(&module_path)?;
-        validate_existing_forgejo_ssh_key_module(&existing, plan, category)?;
+        validate_existing_forgejo_ssh_key_module(&existing, plan, category, &layout)?;
         write_forgejo_ssh_key_module(&repo_root, &module, &module.body, false)?;
     } else {
         if secret_path.exists() {
@@ -498,11 +514,12 @@ pub fn run_forgejo_ssh_key_plan(
     }
 
     let pubkey = read_or_derive_pubkey(&repo_root, &module.secret_path)?;
-    let body = upsert_forgejo_pubkey_comment(
+    let body = upsert_forgejo_pubkey_comment_for(
         &module.body,
         &plan.credential_name,
         &plan.pubkey_var,
         &pubkey,
+        &layout.comment_owner,
     )?;
     fs::write(&module_path, body)?;
 
@@ -535,9 +552,10 @@ fn validate_existing_forgejo_ssh_key_module(
     body: &str,
     plan: &ForgejoSshKeyPlan,
     category: Option<crate::layout::Category>,
+    layout: &RenderLayout,
 ) -> Result<()> {
     let source_line = crate::render::render_source_line(&plan.target, category);
-    let mk_secret_call = format!("{LIB_BINDING}.mkSecret");
+    let mk_secret_call = format!("{}.mkSecret", layout.lib_binding);
     for required in [
         mk_secret_call.as_str(),
         source_line.as_str(),
@@ -845,13 +863,32 @@ fn validate_ed25519_pubkey(pubkey: &str) -> Result<String> {
     Ok(trimmed)
 }
 
+#[cfg(test)]
 pub(crate) fn upsert_forgejo_pubkey_comment(
     body: &str,
     credential_name: &str,
     pubkey_var: &str,
     pubkey: &str,
 ) -> Result<String> {
+    upsert_forgejo_pubkey_comment_for(
+        body,
+        credential_name,
+        pubkey_var,
+        pubkey,
+        &RenderLayout::default().comment_owner,
+    )
+}
+
+pub(crate) fn upsert_forgejo_pubkey_comment_for(
+    body: &str,
+    credential_name: &str,
+    pubkey_var: &str,
+    pubkey: &str,
+    comment_owner: &str,
+) -> Result<String> {
     let pubkey = validate_ed25519_pubkey(pubkey)?;
+    let owner_prefix =
+        format!("# {comment_owner} generated public key for Forgejo Actions secret ");
     let mut lines = Vec::new();
     let mut skip_value_line = false;
     for line in body.lines() {
@@ -861,9 +898,11 @@ pub(crate) fn upsert_forgejo_pubkey_comment(
                 continue;
             }
         }
-        if line
-            .trim_start()
-            .starts_with("# canix generated public key for Forgejo Actions secret ")
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(&owner_prefix)
+            || trimmed.starts_with("# canix generated public key for Forgejo Actions secret ")
+            || trimmed
+                .starts_with("# secret-manager generated public key for Forgejo Actions secret ")
         {
             skip_value_line = true;
             continue;
@@ -885,7 +924,8 @@ pub(crate) fn upsert_forgejo_pubkey_comment(
         .unwrap_or(0);
     let indent = &cleaned[line_start..imports_idx];
     let block = format!(
-        "{indent}# canix generated public key for Forgejo Actions secret {}.\n{indent}# {} = \"{}\";\n",
+        "{indent}# {} generated public key for Forgejo Actions secret {}.\n{indent}# {} = \"{}\";\n",
+        comment_owner,
         credential_name,
         pubkey_var,
         nix_string(&pubkey)

@@ -1,0 +1,286 @@
+//! Runtime stdin-to-agenix ciphertext import over [`StreamEncryptor`].
+//!
+//! Designed for off-host consumers of application-minted tokens (Paradigm 2
+//! cooperating flakes and scripts): secret bytes arrive exclusively over stdin,
+//! stay in zeroized memory, and are piped directly into `agenix-stream-encryptor`
+//! without ever reaching Nix evaluation, argv, temporary plaintext files, or
+//! logs.
+use std::io::{self, Read};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use clap::Args;
+use zeroize::Zeroizing;
+
+use crate::credential_process::{MAX_BYTES, disable_core_dumps};
+use crate::encryption::{StreamEncryptor, require_missing, with_store_write_lock};
+use crate::protection::{self, CredentialProtection};
+use crate::rotate::{contained_rel, distribute, distribute_named, ensure_parent, stage_source};
+use crate::store::Store;
+
+/// Maximum accepted plaintext token size (matches [`StreamEncryptor::encrypt`]).
+pub const MAX_TOKEN_BYTES: usize = MAX_BYTES / 2;
+
+#[derive(Args, Debug, Clone)]
+pub struct ImportTokenArgs {
+    /// Destination encrypted `.age` path, relative to the store root.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Atomically replace an existing encrypted source instead of refusing.
+    #[arg(long)]
+    pub rotate: bool,
+
+    /// Preserve stdin bytes verbatim instead of stripping a single trailing CR/LF.
+    #[arg(long)]
+    pub raw: bool,
+
+    /// Secret-store root; defaults to normal SECRET_MANAGER_STORE discovery.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+
+    /// `lib.mkAgenixStreamEncryptor` executable; defaults to SECRET_MANAGER_AGE_ENCRYPTOR.
+    #[arg(long, value_name = "PATH")]
+    pub encryptor: Option<PathBuf>,
+
+    /// Skip `agenix rekey`; distribute later with `agenix rekey -a`.
+    #[arg(long)]
+    pub no_rekey: bool,
+
+    /// Do not stage the encrypted source, metadata sidecar, or rekeyed copies.
+    #[arg(long)]
+    pub no_stage: bool,
+
+    /// Agenix attribute name of the secret; stages only its rekeyed copies.
+    #[arg(long)]
+    pub secret: Option<String>,
+
+    /// Record when the token expires (`YYYY-MM-DD` or `never`) in `.meta.toml`.
+    #[arg(long, value_name = "YYYY-MM-DD|never", value_parser = crate::meta::parse_expires)]
+    pub expires: Option<String>,
+}
+
+impl ImportTokenArgs {
+    pub fn run(self) -> Result<()> {
+        protection::with_protection(
+            protection::enter_scope,
+            CredentialProtection::acquire,
+            || self.import_from_reader(io::stdin().lock()),
+        )
+    }
+
+    /// Read plaintext from `reader`, encrypt via [`StreamEncryptor`], stamp
+    /// rotation metadata, and optionally stage and rekey.
+    pub fn import_from_reader(&self, reader: impl Read) -> Result<()> {
+        disable_core_dumps()?;
+
+        let store = match &self.store {
+            Some(root) => Store { root: root.clone() },
+            None => Store::discover()?,
+        };
+        let rel = contained_rel(&store.root, &self.out.to_string_lossy())?;
+        let out = store.root.join(&rel);
+
+        if !self.rotate {
+            require_missing(&out)
+                .with_context(|| format!("{} (pass --rotate to replace it)", out.display()))?;
+        }
+
+        let encryptor = match &self.encryptor {
+            Some(path) => StreamEncryptor::new(path.clone())?,
+            None => StreamEncryptor::from_env()?,
+        };
+
+        let payload = read_token(reader, self.raw)?;
+
+        let out = with_store_write_lock(&store.root, || {
+            let out = ensure_parent(&store.root, &rel)?;
+            if self.rotate && out.exists() {
+                encryptor.encrypt_replace(&out, &payload)
+            } else {
+                encryptor.encrypt_new(&out, &payload)
+            }
+            .with_context(|| format!("encrypting {}", out.display()))?;
+            crate::meta::stamp_rotation(&out, self.expires.as_deref())?;
+            Ok(out)
+        })?;
+        drop(payload);
+
+        stage_source(&store.root, &rel, self.no_stage)?;
+        let sidecar = crate::meta::sidecar_path(&out);
+        if let Ok(sidecar_rel) = sidecar.strip_prefix(&store.root)
+            && sidecar.exists()
+        {
+            stage_source(&store.root, sidecar_rel, self.no_stage)?;
+        }
+
+        if self.no_rekey {
+            eprintln!("skipped rekey — run `agenix rekey -a` before deploying.");
+        } else if let Some(secret) = &self.secret {
+            distribute_named(&store.root, &rel, secret, self.no_stage)?;
+        } else {
+            distribute(&store.root, &rel, self.no_stage)?;
+        }
+
+        eprintln!("encrypted token stored: {}", out.display());
+        Ok(())
+    }
+}
+
+fn read_token(reader: impl Read, raw: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    reader
+        .take((MAX_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .context("reading token from stdin")?;
+    ensure!(
+        buf.len() <= MAX_TOKEN_BYTES,
+        "stdin token exceeds {} KiB limit; nothing was stored",
+        MAX_TOKEN_BYTES / 1024
+    );
+    if !raw && buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    ensure!(!buf.is_empty(), "stdin token is empty; nothing was stored");
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn rage_fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let identity =
+            crate::credential_process::capture(&mut Command::new("rage-keygen"), None).unwrap();
+        let recipient = crate::credential_process::capture(
+            Command::new("rage-keygen").arg("-y"),
+            Some(&identity),
+        )
+        .unwrap();
+        let identity_path = root.join("identity.key");
+        fs::write(&identity_path, &identity).unwrap();
+        let encryptor = root.join("encryptor");
+        fs::write(
+            &encryptor,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = encrypt ] || exit 2\nshift\nexec rage --encrypt -r '{}' \"$@\"\n",
+                std::str::from_utf8(&recipient).unwrap().trim()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&encryptor, fs::Permissions::from_mode(0o700)).unwrap();
+        (identity_path, encryptor)
+    }
+
+    fn decrypt(identity: &Path, ciphertext: &Path) -> Vec<u8> {
+        crate::credential_process::capture(
+            Command::new("rage")
+                .arg("--decrypt")
+                .arg("-i")
+                .arg(identity)
+                .arg(ciphertext),
+            None,
+        )
+        .unwrap()
+        .to_vec()
+    }
+
+    fn args(store: &Path, encryptor: &Path, out: &str) -> ImportTokenArgs {
+        ImportTokenArgs {
+            out: PathBuf::from(out),
+            rotate: false,
+            raw: false,
+            store: Some(store.to_path_buf()),
+            encryptor: Some(encryptor.to_path_buf()),
+            no_rekey: true,
+            no_stage: true,
+            secret: None,
+            expires: None,
+        }
+    }
+
+    #[test]
+    fn imports_trims_rotates_and_keeps_only_ciphertext() {
+        let root = tempfile::tempdir().unwrap();
+        let (identity, encryptor) = rage_fixture(root.path());
+
+        let token = b"app-minted-secret-token-xyz\r\n";
+        let mut cmd = args(root.path(), &encryptor, "age/secrets/app/token.age");
+        cmd.expires = Some("never".to_string());
+        cmd.import_from_reader(Cursor::new(token)).unwrap();
+
+        let dest = root.path().join("age/secrets/app/token.age");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let raw_bytes = fs::read(&dest).unwrap();
+        assert!(!raw_bytes.windows(16).any(|w| w == b"app-minted-secre"));
+        assert_eq!(decrypt(&identity, &dest), b"app-minted-secret-token-xyz");
+        assert!(crate::meta::sidecar_path(&dest).exists());
+
+        // Refuses overwrite without --rotate
+        let err = args(root.path(), &encryptor, "age/secrets/app/token.age")
+            .import_from_reader(Cursor::new(b"other"))
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("other"));
+        assert_eq!(decrypt(&identity, &dest), b"app-minted-secret-token-xyz");
+
+        // Replaces atomically with --rotate and --raw preserves trailing newline
+        let mut rotate = args(root.path(), &encryptor, "age/secrets/app/token.age");
+        rotate.rotate = true;
+        rotate.raw = true;
+        rotate
+            .import_from_reader(Cursor::new(b"rotated-token\n"))
+            .unwrap();
+        assert_eq!(decrypt(&identity, &dest), b"rotated-token\n");
+    }
+
+    #[test]
+    fn rejects_empty_oversized_traversal_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let (_identity, encryptor) = rage_fixture(root.path());
+
+        for bad_input in [b"".as_slice(), b"\n", b"\r\n"] {
+            let err = args(root.path(), &encryptor, "age/secrets/empty.age")
+                .import_from_reader(Cursor::new(bad_input))
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("empty"), "{err:#}");
+            assert!(!root.path().join("age/secrets/empty.age").exists());
+        }
+
+        let oversized = vec![b'a'; MAX_TOKEN_BYTES + 1];
+        assert!(
+            args(root.path(), &encryptor, "age/secrets/big.age")
+                .import_from_reader(Cursor::new(oversized))
+                .is_err()
+        );
+        assert!(!root.path().join("age/secrets/big.age").exists());
+
+        assert!(
+            args(root.path(), &encryptor, "../outside.age")
+                .import_from_reader(Cursor::new(b"tok"))
+                .is_err()
+        );
+
+        let target = root.path().join("real.age");
+        fs::write(
+            &target,
+            b"age-encryption.org/v1\nexisting-ciphertext-padded-above-minimum-supported-age-file-size",
+        )
+        .unwrap();
+        let link = root.path().join("link.age");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut cmd = args(root.path(), &encryptor, "link.age");
+        cmd.rotate = true;
+        assert!(cmd.import_from_reader(Cursor::new(b"tok")).is_err());
+    }
+}

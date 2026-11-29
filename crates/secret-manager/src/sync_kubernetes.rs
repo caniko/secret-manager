@@ -492,7 +492,7 @@ fn dockerconfig(
             .any(|c| c.is_ascii_whitespace() || c.is_control())
     {
         bail!(
-            "refusing to sync kubernetes {}/{}/secret/{}: the dockerconfigjson value is empty or contains whitespace or control characters; re-enroll it with `canix secret dockerhub-pat --replace`",
+            "refusing to sync kubernetes {}/{}/secret/{}: the dockerconfigjson value is empty or contains whitespace or control characters; re-enroll it with `dockerhub-pat --replace`",
             destination.context,
             destination.namespace,
             destination.secret

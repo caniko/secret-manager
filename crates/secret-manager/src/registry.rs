@@ -67,6 +67,10 @@ pub struct RunnerEnvAddArgs {
     /// Job-visible environment variable that points to the mounted secret file.
     #[arg(long)]
     pub env: String,
+
+    /// Registry scope to append the entry to (defaults to the sole scope or `"default"`).
+    #[arg(long)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -80,9 +84,11 @@ pub enum ExportFormat {
 pub struct SecretRegistry {
     #[serde(default)]
     pub scopes: BTreeMap<String, EnvRegistry>,
-    #[serde(default)]
+    /// Deprecated legacy consumer projection; prefer `scopes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_personal_pc_env: Option<EnvRegistry>,
-    #[serde(default)]
+    /// Deprecated legacy consumer projection; prefer `scopes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_personal_pc_env: Option<EnvRegistry>,
 }
 
@@ -202,6 +208,7 @@ impl RunnerEnvCmd {
 impl CheckArgs {
     pub fn run(self) -> Result<()> {
         let registry = load_registry(&self.input)?;
+        warn_deprecated_root_scopes(&registry);
         let summary = summarize(&registry);
         println!("registry: {}", self.input.display());
         println!("scopes: {}", summary.scopes);
@@ -219,6 +226,7 @@ impl CheckArgs {
 impl ExportArgs {
     pub fn run(self) -> Result<()> {
         let registry = load_registry(&self.input)?;
+        warn_deprecated_root_scopes(&registry);
         let body = match self.format {
             ExportFormat::Json => serde_json::to_string_pretty(&registry)? + "\n",
             ExportFormat::Nix => render_registry_nix(&registry, &self.input),
@@ -244,17 +252,49 @@ impl RunnerEnvAddArgs {
         }
 
         let registry = load_registry(&self.registry)?;
+        let scope = resolve_target_scope(&registry, self.scope.as_deref())?;
         ensure_id_absent(&registry, &self.id)?;
-        let block = render_runner_env_append(&self.id, &self.secret, &self.env, &instances);
+        let block = render_runner_env_append(&scope, &self.id, &self.secret, &self.env, &instances);
         append_pkl_block(&self.registry, &block)?;
         eprintln!(
-            "registered runner file env `{}` -> {} for {}",
+            "registered runner file env `{}` -> {} in scope `{}` for {}",
             self.env,
             self.secret,
+            scope,
             instances.join(", ")
         );
         Ok(())
     }
+}
+
+fn warn_deprecated_root_scopes(registry: &SecretRegistry) {
+    if registry.can_personal_pc_env.is_some() || registry.shared_personal_pc_env.is_some() {
+        eprintln!(
+            "warning: `canPersonalPcEnv` and `sharedPersonalPcEnv` are deprecated in SecretRegistry.pkl; author entries under `scopes` instead"
+        );
+    }
+}
+
+fn resolve_target_scope(registry: &SecretRegistry, explicit: Option<&str>) -> Result<String> {
+    if let Some(scope) = explicit {
+        if scope.is_empty() {
+            bail!("--scope must not be empty");
+        }
+        return Ok(scope.to_string());
+    }
+    if registry.scopes.len() == 1 {
+        return Ok(registry.scopes.keys().next().unwrap().clone());
+    }
+    if registry.scopes.contains_key("default") || registry.scopes.is_empty() {
+        return Ok("default".to_string());
+    }
+    let known = registry
+        .scopes
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!("registry has multiple scopes ({known}); pass --scope <SCOPE>")
 }
 
 pub fn load_registry(path: &Path) -> Result<SecretRegistry> {
@@ -343,13 +383,20 @@ fn append_pkl_block(path: &Path, block: &str) -> Result<()> {
     fs::write(path, current).with_context(|| format!("writing {}", path.display()))
 }
 
-fn render_runner_env_append(id: &str, secret: &str, env: &str, instances: &[String]) -> String {
+fn render_runner_env_append(
+    scope: &str,
+    id: &str,
+    secret: &str,
+    env: &str,
+    instances: &[String],
+) -> String {
     let source_name = secret
         .strip_prefix("age/secrets/modules/")
         .and_then(|s| s.strip_suffix(".age"))
         .unwrap_or(id);
+    let scope_lit = pkl::string_literal(scope);
     format!(
-        "\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {{\n  [\"can\"] = (scopes[\"can\"]) {{\n    encrypted = (scopes[\"can\"].encrypted) {{\n      [{}] = new S.EncryptedSecret {{\n        source = new S.Source {{ kind = \"module\"; name = {}; relative = {} }}\n        runnerFileEnv = new Listing {{ new S.RunnerFileEnvTarget {{ env = {}; instances = new Listing {{ {} }} }} }}\n      }}\n    }}\n  }}\n}}\n",
+        "\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {{\n  [{scope_lit}] = (scopes[{scope_lit}]) {{\n    encrypted = (scopes[{scope_lit}].encrypted) {{\n      [{}] = new S.EncryptedSecret {{\n        source = new S.Source {{ kind = \"module\"; name = {}; relative = {} }}\n        runnerFileEnv = new Listing {{ new S.RunnerFileEnvTarget {{ env = {}; instances = new Listing {{ {} }} }} }}\n      }}\n    }}\n  }}\n}}\n",
         pkl::string_literal(id),
         pkl::string_literal(source_name),
         pkl::string_literal(secret),
@@ -403,20 +450,14 @@ fn render_registry_nix(registry: &SecretRegistry, source: &Path) -> String {
         "# Generated from {}; do not edit by hand.\n{{\n",
         source.display()
     );
-    if let Some(scope) = registry
-        .can_personal_pc_env
-        .as_ref()
-        .or_else(|| registry.scopes.get("can"))
-    {
+    // Preserve deprecated root projections only when explicitly authored in a
+    // legacy registry; generic `scopes`-based registries emit only `scopes`.
+    if let Some(scope) = registry.can_personal_pc_env.as_ref() {
         out.push_str("  canPersonalPcEnv = ");
         render_env_registry(&mut out, scope, 2);
         out.push_str(";\n");
     }
-    if let Some(scope) = registry
-        .shared_personal_pc_env
-        .as_ref()
-        .or_else(|| registry.scopes.get("shared"))
-    {
+    if let Some(scope) = registry.shared_personal_pc_env.as_ref() {
         out.push_str("  sharedPersonalPcEnv = ");
         render_env_registry(&mut out, scope, 2);
         out.push_str(";\n");
@@ -761,6 +802,36 @@ mod tests {
         assert!(rendered.contains("runnerFileEnv"));
         assert!(rendered.contains("COPR_TOKEN_FILE"));
         assert!(rendered.contains("nixTrusted"));
+        assert!(!rendered.contains("canPersonalPcEnv"));
+        assert!(!rendered.contains("sharedPersonalPcEnv"));
+    }
+
+    #[test]
+    fn deprecated_root_projections_are_omitted_unless_explicitly_authored() {
+        let mut registry = SecretRegistry {
+            scopes: BTreeMap::from([("team".to_string(), EnvRegistry::default())]),
+            can_personal_pc_env: None,
+            shared_personal_pc_env: None,
+        };
+        let json = serde_json::to_value(&registry).unwrap();
+        assert!(json.get("canPersonalPcEnv").is_none());
+        assert!(json.get("sharedPersonalPcEnv").is_none());
+        assert!(json.get("scopes").is_some());
+
+        registry.can_personal_pc_env = Some(EnvRegistry::default());
+        let legacy_nix = render_registry_nix(&registry, Path::new("legacy.pkl"));
+        assert!(legacy_nix.contains("canPersonalPcEnv = "));
+        assert!(!legacy_nix.contains("sharedPersonalPcEnv = "));
+
+        let block = render_runner_env_append(
+            "team",
+            "ci-token",
+            "age/secrets/modules/ci/token.age",
+            "CI_TOKEN_FILE",
+            &["runnerA".to_string()],
+        );
+        assert!(block.contains("[\"team\"] = (scopes[\"team\"])"));
+        assert!(!block.contains("[\"can\"]"));
     }
 
     #[test]

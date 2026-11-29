@@ -42,6 +42,13 @@ pub trait StoreEnv {
     fn host_secret_dir(&self) -> PathBuf {
         PathBuf::from(DEFAULT_HOST_SECRET_DIR)
     }
+
+    /// Repository module layout and Nix library binding used when rendering
+    /// secret declaration modules. Embedders override this to supply their
+    /// own directory structure and Nix argument name.
+    fn render_layout(&self) -> crate::render::RenderLayout {
+        crate::render::RenderLayout::default()
+    }
 }
 
 /// Permissive environment for standalone use: any host name is accepted
