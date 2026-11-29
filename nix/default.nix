@@ -519,12 +519,12 @@ nix-manager-core.lib.mkManagerOutputs {
         })).success;
       nullScriptGenBlocked =
         !(builtins.tryEval
-          (secretLib.mkRuntimeSecretFile {
+          ((secretLib.mkRuntimeSecretFile {
             name = "bad-null-script";
             path = "/run/app/token";
             source = "age/secrets/bad.age";
             generator = {script = null;};
-          }).config.age.secrets.bad-null-script.generator.script).success;
+          }).module {config = {};}).age.secrets.bad-null-script.generator.script).success;
       agenixDirBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-agenix-dir";
@@ -537,6 +537,34 @@ nix-manager-core.lib.mkManagerOutputs {
           path = "/run/agenix.d/1/token";
           source = "age/secrets/bad.age";
         })).success;
+      customAgenixDirBlocked =
+        !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-custom-agenix-dir";
+              path = "/var/run/custom-agenix/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age = {
+                secretsDir = "/var/run/custom-agenix";
+                secretsMountPoint = "/var/run/custom-agenix.d";
+              };
+            }).age.secrets.bad-custom-agenix-dir.path).success;
+      customAgenixMountPointBlocked =
+        !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-custom-agenix-mount";
+              path = "/var/run/custom-agenix.d/1/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age = {
+                secretsDir = "/var/run/custom-agenix";
+                secretsMountPoint = "/var/run/custom-agenix.d";
+              };
+            }).age.secrets.bad-custom-agenix-mount.path).success;
+      runtimeDefaultEval = runtimeDefault.module {config = {};};
+      runtimeManagedDirEval = runtimeManagedDir.module {config = {};};
+      runtimeNonRootOwnerManagedDirEval = runtimeNonRootOwnerManagedDir.module {config = {};};
+      runtimeRootOnlyManagedDirEval = runtimeRootOnlyManagedDir.module {config = {};};
     in
       assert evaluated.age.secrets.custom-string-gen.generator
       == {
@@ -566,31 +594,31 @@ nix-manager-core.lib.mkManagerOutputs {
       assert evaluated.age.secrets.shared-custom.intermediary == false;
       assert runtimeDefault.path == "/run/nexus/token";
       assert runtimeDefault.dir == "/run/nexus";
-      assert runtimeDefault.config.age.secrets.nexus-token.path == "/run/nexus/token";
-      assert runtimeDefault.config.age.secrets.nexus-token.symlink == false;
-      assert runtimeDefault.config.age.secrets.nexus-token.mode == "0400";
-      assert runtimeDefault.config.age.secrets.nexus-token.owner == "nexus";
-      assert !(runtimeDefault.config ? systemd);
-      assert runtimeManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/secret-manager/nexus".d
+      assert runtimeDefaultEval.age.secrets.nexus-token.path == "/run/nexus/token";
+      assert runtimeDefaultEval.age.secrets.nexus-token.symlink == false;
+      assert runtimeDefaultEval.age.secrets.nexus-token.mode == "0400";
+      assert runtimeDefaultEval.age.secrets.nexus-token.owner == "nexus";
+      assert !(runtimeDefaultEval ? systemd);
+      assert runtimeManagedDirEval.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/secret-manager/nexus".d
       == {
         mode = "0710";
         user = "root";
         group = "nexus";
       };
-      assert runtimeNonRootOwnerManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-app-managed"."/run/secret-manager/app".d
+      assert runtimeNonRootOwnerManagedDirEval.systemd.tmpfiles.settings."10-secret-manager-app-managed"."/run/secret-manager/app".d
       == {
         mode = "0710";
         user = "root";
         group = "app";
       };
-      assert runtimeNonRootOwnerManagedDir.config.age.secrets.app-managed.owner == "app";
-      assert runtimeRootOnlyManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-root"."/run/secret-manager/root".d
+      assert runtimeNonRootOwnerManagedDirEval.age.secrets.app-managed.owner == "app";
+      assert runtimeRootOnlyManagedDirEval.systemd.tmpfiles.settings."10-secret-manager-root"."/run/secret-manager/root".d
       == {
         mode = "0700";
         user = "root";
         group = "root";
       };
-      assert runtimeRootOnlyManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-root"."/run/secret-manager".d.content
+      assert runtimeRootOnlyManagedDirEval.systemd.tmpfiles.settings."10-secret-manager-root"."/run/secret-manager".d.content
       == {
         mode = "0711";
         user = "root";
@@ -611,6 +639,8 @@ nix-manager-core.lib.mkManagerOutputs {
       assert nullScriptGenBlocked;
       assert agenixDirBlocked;
       assert agenixMountPointBlocked;
+      assert customAgenixDirBlocked;
+      assert customAgenixMountPointBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

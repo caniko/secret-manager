@@ -924,11 +924,10 @@ fn has_s_alias(current: &str) -> bool {
         };
         if let Some(len) = kw_len {
             let mut j = i + len;
-            let ws_start = j;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j > ws_start && j < bytes.len() && bytes[j] == b'"' {
+            if j < bytes.len() && bytes[j] == b'"' {
                 j += 1;
                 while j < bytes.len() {
                     if bytes[j] == b'\\' {
@@ -1690,6 +1689,7 @@ mod tests {
             "import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"
         ));
         assert!(has_s_alias("import \"SecretRegistry.pkl\" as\n  S\n"));
+        assert!(has_s_alias("import\"SecretRegistry.pkl\"as\n  S\n"));
         assert!(!has_s_alias("import \"SecretRegistry.pkl\" as Scope\n"));
         assert!(
             find_top_level_scopes_span(

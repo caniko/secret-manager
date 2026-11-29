@@ -600,6 +600,34 @@
           inherit settings;
         });
     };
+    normalizeBase = p: lib.removeSuffix "/" (toString p);
+    isUnderBase = base: p: let
+      b = normalizeBase base;
+    in
+      p == b || lib.hasPrefix "${b}/" p;
+
+    module = {config, ...}: let
+      secretsDir = normalizeBase (config.age.secretsDir or "/run/agenix");
+      secretsMountPoint = normalizeBase (config.age.secretsMountPoint or "/run/agenix.d");
+      safeFromAgenix =
+        !(isUnderBase secretsDir pathStr)
+        && !(isUnderBase secretsMountPoint pathStr);
+      guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not be under age.secretsDir (`${secretsDir}`) or age.secretsMountPoint (`${secretsMountPoint}`); agenix swaps generations and deletes `symlink = false` files written there; use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
+    in
+      {
+        assertions = [
+          {
+            assertion = safeFromAgenix;
+            message = guardMsg;
+          }
+        ];
+        age.secrets.${secretName} =
+          ageConfig.age.secrets.${secretName}
+          // {
+            path = assert lib.assertMsg safeFromAgenix guardMsg; pathStr;
+          };
+      }
+      // dirTmpfilesConfig;
   in
     assert lib.assertMsg (source != null)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): `source` (rekeyFile) is required";
@@ -621,8 +649,7 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true with non-root owner/group (`${toString owner}:${toString group}`) requires traversal via a non-root `group`/`dirGroup` or an explicit traversable `dirMode`, because managed directories are owned by `root`"; {
       path = pathStr;
       dir = dirStr;
-      inherit secretName tmpfilesName;
-      config = ageConfig // dirTmpfilesConfig;
+      inherit secretName tmpfilesName module;
     };
 
   # Pure path-only systemd `LoadCredential` / `%d/<name>` binding helper.

@@ -729,6 +729,7 @@ fn refuse_ignored(repo_root: &Path, rels: &[&Path]) -> Result<()> {
 fn refuse_unusual_index(repo_root: &Path, rels: &[&Path]) -> Result<()> {
     let listed = |args: &[&str]| -> Result<String> {
         let out = store_command("git")
+            .arg("--literal-pathspecs")
             .args(args)
             .arg("--")
             .args(rels)
@@ -782,7 +783,7 @@ fn index_snapshot(repo_root: &Path, rels: &[&Path]) -> Result<IndexSnapshot> {
     };
     for rel in rels {
         let listed = store_command("git")
-            .args(["ls-files", "-s", "-z", "--"])
+            .args(["--literal-pathspecs", "ls-files", "-s", "-z", "--"])
             .arg(rel)
             .current_dir(repo_root)
             .output()
@@ -821,7 +822,14 @@ fn restore_index(repo_root: &Path, snapshot: &IndexSnapshot) -> Result<()> {
     }
     if !snapshot.absent.is_empty() {
         let status = store_command("git")
-            .args(["rm", "--cached", "-q", "--ignore-unmatch", "--"])
+            .args([
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--",
+            ])
             .args(&snapshot.absent)
             .current_dir(repo_root)
             .status()
