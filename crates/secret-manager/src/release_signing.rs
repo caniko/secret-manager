@@ -936,10 +936,13 @@ pub fn refuse_staged(root: &Path, paths: &[&Path]) -> Result<()> {
         return Ok(());
     }
     let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--cached", "--name-only", "--"]);
+    command.arg("-C").arg(root).args([
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--name-only",
+        "--",
+    ]);
     for path in paths {
         command.arg(path);
     }
@@ -1774,6 +1777,36 @@ mod tests {
                 .stdout
                 .starts_with(b"age/minisign/key.pub")
         );
+    }
+
+    #[test]
+    fn install_local_refuses_pre_staged_magic_pathspec_filename() {
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        assert!(git(root, &["init", "-q"]).status.success());
+        let target = root.join(":(top)key.age");
+        std::fs::write(&target, b"existing staged").unwrap();
+        assert!(
+            git(root, &["--literal-pathspecs", "add", "--", ":(top)key.age"])
+                .status
+                .success()
+        );
+        let writes = [LocalWrite::plain(&target, b"replacement")];
+        let staged = [target.as_path()];
+
+        let err = install_local(root, &writes, &staged, |write| {
+            std::fs::write(&write.path, b"replacement")?;
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("already has staged changes"),
+            "{err:#}"
+        );
+        let index_bytes = git(root, &["show", "::(top)key.age"]).stdout;
+        assert_eq!(index_bytes, b"existing staged");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing staged");
     }
 
     #[test]
