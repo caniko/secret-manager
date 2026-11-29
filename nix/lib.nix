@@ -489,7 +489,13 @@
   #
   # Managing a dedicated parent directory via tmpfiles is opt-in
   # (`manageDir ? false`) so existing shared directories like `/run` are never
-  # re-permissioned.
+  # re-permissioned. Because `agenix` installs and `chown`s the secret as
+  # `root`, managed parent directories are always owned by `root` and reject
+  # group/world-writable modes; service traversal is granted separately via
+  # `dirGroup` (defaults to `group`, default mode `0710` for a non-root group
+  # and `0700` for `root`). When `manageDir = false`, callers must uphold the
+  # same invariant on any caller-managed parent directory: keep it owned by
+  # `root` and non-writable by the unprivileged service user.
   mkRuntimeSecretFile = {
     name,
     path,
@@ -504,6 +510,7 @@
     owner ? "root",
     group ? "root",
     mode ? "0400",
+    dirGroup ? group,
     dirMode ? null,
     dir ? builtins.dirOf path,
     tmpfilesName ? "10-secret-manager-${name}",
@@ -511,14 +518,18 @@
   }: let
     pathStr = toString path;
     dirStr = toString dir;
+    isRoot = x: x == "root" || x == "0";
     effectiveDirMode =
       if dirMode != null
       then dirMode
-      else if owner != group
-      then "0750"
+      else if !(isRoot dirGroup)
+      then "0710"
       else "0700";
 
     validMode = m: builtins.isString m && builtins.match "[0-7]{3,4}" m != null;
+    validDirMode = m: builtins.isString m && builtins.match "0?[0-7][0145][0145]" m != null;
+    groupTraversable = m: builtins.isString m && builtins.match "0?[0-7][15][0145]" m != null;
+    worldTraversable = m: builtins.isString m && builtins.match "0?[0-7][0145][15]" m != null;
 
     normalizedGenerator = normalizeSecretGenerator {
       context = "mkRuntimeSecretFile ${name}";
@@ -530,8 +541,8 @@
       systemd.tmpfiles.settings.${tmpfilesName} = {
         ${dirStr}.d = {
           mode = effectiveDirMode;
-          user = owner;
-          inherit group;
+          user = "root";
+          group = dirGroup;
         };
       };
     };
@@ -564,8 +575,10 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true refuses shared system directory `${dirStr}`";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
-    assert lib.assertMsg (validMode effectiveDirMode)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string"; {
+    assert lib.assertMsg (validDirMode effectiveDirMode)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string with no special, group-write, or world-write bits";
+    assert lib.assertMsg (!manageDir || (isRoot owner && isRoot group) || (!(isRoot dirGroup) && groupTraversable effectiveDirMode) || worldTraversable effectiveDirMode)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true with non-root owner/group (`${owner}:${group}`) requires traversal via a non-root `group`/`dirGroup` or an explicit traversable `dirMode`, because managed directories are owned by `root`"; {
       path = pathStr;
       dir = dirStr;
       inherit secretName tmpfilesName;

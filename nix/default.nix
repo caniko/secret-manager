@@ -343,6 +343,22 @@ nix-manager-core.lib.mkManagerOutputs {
         manageDir = true;
       };
 
+      runtimeNonRootOwnerManagedDir = secretLib.mkRuntimeSecretFile {
+        name = "app-managed";
+        path = "/run/app/token";
+        source = "age/secrets/app_token.age";
+        owner = "app";
+        group = "app";
+        manageDir = true;
+      };
+
+      runtimeRootOnlyManagedDir = secretLib.mkRuntimeSecretFile {
+        name = "root-managed";
+        path = "/run/root-only/token";
+        source = "age/secrets/root_token.age";
+        manageDir = true;
+      };
+
       cred = secretLib.mkCredentialBinding {
         name = "tokens.toml";
         path = "/run/agenix/detritus_tokens";
@@ -426,6 +442,34 @@ nix-manager-core.lib.mkManagerOutputs {
           source = "age/secrets/bad.age";
           manageDir = true;
         })).success;
+      groupWritableDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-group-write";
+          path = "/run/app/token";
+          source = "age/secrets/bad.age";
+          owner = "app";
+          group = "app";
+          dirMode = "0770";
+          manageDir = true;
+        })).success;
+      worldWritableDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-world-write";
+          path = "/run/app/token";
+          source = "age/secrets/bad.age";
+          owner = "app";
+          group = "app";
+          dirMode = "0752";
+          manageDir = true;
+        })).success;
+      untraversableOwnerBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-untraversable";
+          path = "/run/app/token";
+          source = "age/secrets/bad.age";
+          owner = "app";
+          manageDir = true;
+        })).success;
     in
       assert evaluated.age.secrets.custom-string-gen.generator
       == {
@@ -460,9 +504,30 @@ nix-manager-core.lib.mkManagerOutputs {
       assert runtimeDefault.config.age.secrets.nexus-token.mode == "0400";
       assert runtimeDefault.config.age.secrets.nexus-token.owner == "nexus";
       assert !(runtimeDefault.config ? systemd);
-      assert runtimeManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/nexus".d.mode == "0750";
+      assert runtimeManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/nexus".d
+      == {
+        mode = "0710";
+        user = "root";
+        group = "nexus";
+      };
+      assert runtimeNonRootOwnerManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-app-managed"."/run/app".d
+      == {
+        mode = "0710";
+        user = "root";
+        group = "app";
+      };
+      assert runtimeNonRootOwnerManagedDir.config.age.secrets.app-managed.owner == "app";
+      assert runtimeRootOnlyManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-root-managed"."/run/root-only".d
+      == {
+        mode = "0700";
+        user = "root";
+        group = "root";
+      };
       assert nonCanonicalPathBlocked;
       assert sharedRootBlocked;
+      assert groupWritableDirBlocked;
+      assert worldWritableDirBlocked;
+      assert untraversableOwnerBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

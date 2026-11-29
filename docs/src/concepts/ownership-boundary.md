@@ -24,8 +24,12 @@ mechanics from both consumer data repositories and cooperating owned flakes.
     optional private temporary directories for dependency-consuming generators.
   - `mkRuntimeSecretFile`: private regular-file materialization via
     `age.secrets` (`path`, `symlink = false`, `0400` default) with opt-in
-    dedicated directory creation via `systemd.tmpfiles.settings` (`0700`/`0750`
-    defaults), without world-readable `0444` runner defaults.
+    root-owned, non-service-writable parent directory creation via
+    `systemd.tmpfiles.settings` (`0700` for `root`, `0710` with traversal via
+    `group`/`dirGroup` for non-root services), without world-readable `0444`
+    runner defaults. Caller-managed parent directories (`manageDir = false`)
+    must uphold the same root-owned, non-writable invariant because `agenix`
+    writes and `chown`s the secret as `root`.
   - `mkCredentialBinding`: pure path-only systemd `LoadCredential` and
     `%d/<name>` (`$CREDENTIALS_DIRECTORY/<name>`) binding helper that rejects
     Nix store paths.
