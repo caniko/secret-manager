@@ -644,14 +644,8 @@ fn select_unambiguous_candidate(
         return Ok(valid.swap_remove(0).2);
     }
 
-    if body_prefixes.len() == 1
-        && let Some(pos) = valid.iter().position(|(p, _, _)| p == &body_prefixes[0])
-    {
-        return Ok(valid.swap_remove(pos).2);
-    }
-
     bail!(
-        "ambiguous SecretRegistry schema prefix in {} (multiple schema modules validated); edit the registry manually",
+        "ambiguous SecretRegistry schema prefix in {} (multiple schema modules validated without an explicit `scopes` type); edit the registry manually",
         path.display()
     )
 }
@@ -2038,6 +2032,35 @@ mod tests {
             "unexpected err: {err:#}"
         );
         assert_eq!(fs::read_to_string(&ambig_reg).unwrap(), ambig_orig);
+
+        // Two imported schema modules where `scopes` uses a typealias and the body
+        // references the other schema in a local binding: must refuse without modifying.
+        let body_ambig_reg = two_dir.join("body-ambiguous.pkl");
+        let body_ambig_orig = "import \"SecretRegistry.pkl\" as Registry\n\
+                               import \"OtherSchema.pkl\" as Other\n\n\
+                               typealias Scope = Registry.EnvRegistry\n\
+                               scopes: Mapping<String, Scope> = new {\n  \
+                                 local unused = new Other.EnvRegistry {}\n\
+                               }\n";
+        fs::write(&body_ambig_reg, body_ambig_orig).unwrap();
+        let err = RunnerEnvAddArgs {
+            registry: body_ambig_reg.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "unexpected err: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&body_ambig_reg).unwrap(),
+            body_ambig_orig
+        );
     }
 
     #[test]
