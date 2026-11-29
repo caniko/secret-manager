@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -254,8 +255,16 @@ impl RunnerEnvAddArgs {
         let registry = load_registry(&self.registry)?;
         let scope = resolve_target_scope(&registry, self.scope.as_deref())?;
         ensure_id_absent(&registry, &self.id)?;
-        let block = render_runner_env_append(&scope, &self.id, &self.secret, &self.env, &instances);
-        append_pkl_block(&self.registry, &block)?;
+        let scope_exists = registry.scopes.contains_key(&scope);
+        let entry_body = render_runner_env_scope_body(
+            &scope,
+            scope_exists,
+            &self.id,
+            &self.secret,
+            &self.env,
+            &instances,
+        );
+        update_and_validate_pkl_registry(&self.registry, &entry_body)?;
         eprintln!(
             "registered runner file env `{}` -> {} in scope `{}` for {}",
             self.env,
@@ -284,6 +293,13 @@ fn resolve_target_scope(registry: &SecretRegistry, explicit: Option<&str>) -> Re
     }
     if registry.scopes.len() == 1 {
         return Ok(registry.scopes.keys().next().unwrap().clone());
+    }
+    // Retain the legacy `can` default for registries that carry the deprecated
+    // personal-PC root projections alongside `scopes["can"]`.
+    if (registry.can_personal_pc_env.is_some() || registry.shared_personal_pc_env.is_some())
+        && registry.scopes.contains_key("can")
+    {
+        return Ok("can".to_string());
     }
     if registry.scopes.contains_key("default") || registry.scopes.is_empty() {
         return Ok("default".to_string());
@@ -373,18 +389,222 @@ fn ensure_id_absent(registry: &SecretRegistry, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn append_pkl_block(path: &Path, block: &str) -> Result<()> {
-    let mut current =
+fn update_and_validate_pkl_registry(path: &Path, scope_body: &str) -> Result<()> {
+    let current =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    if !current.ends_with('\n') {
-        current.push('\n');
-    }
-    current.push_str(block);
-    fs::write(path, current).with_context(|| format!("writing {}", path.display()))
+    let candidate = splice_scopes_amendment(&current, scope_body);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".secret-manager-registry-")
+        .suffix(".pkl")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating candidate registry in {}", parent.display()))?;
+    temp.write_all(candidate.as_bytes())
+        .with_context(|| format!("writing candidate registry for {}", path.display()))?;
+    temp.as_file().sync_all()?;
+
+    load_registry(temp.path())
+        .with_context(|| format!("validating updated registry for {}", path.display()))?;
+
+    temp.persist(path)
+        .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
+    Ok(())
 }
 
-fn render_runner_env_append(
+struct ScopesSpan {
+    /// Byte offset of the first `{` of the top-level `scopes` block.
+    open_brace: usize,
+    /// Byte offset immediately after the last closing `}` (including chained `{ ... }`).
+    close_end: usize,
+    /// True when written as `scopes { ... }` without `=` (amendment syntax cannot
+    /// directly chain a trailing `{ ... }` unless normalized to `scopes = (scopes) {`).
+    is_amendment_block: bool,
+}
+
+/// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
+/// so `pklr` never sees duplicate top-level `scopes` properties, or append a
+/// new `scopes = (scopes) { ... }` expression when the module inherits `scopes`.
+fn splice_scopes_amendment(current: &str, scope_body: &str) -> String {
+    if let Some(span) = find_top_level_scopes_span(current) {
+        let mut out = String::with_capacity(current.len() + scope_body.len() + 80);
+        if span.is_amendment_block {
+            out.push_str(&current[..span.open_brace]);
+            out.push_str("= (scopes) ");
+            out.push_str(&current[span.open_brace..span.close_end]);
+        } else {
+            out.push_str(&current[..span.close_end]);
+        }
+        out.push_str(" {\n  // Added by `secret-manager forgejo runner-env add`.\n");
+        out.push_str(scope_body);
+        out.push('}');
+        out.push_str(&current[span.close_end..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let mut out = current.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {\n");
+    out.push_str(scope_body);
+    out.push_str("}\n");
+    out
+}
+
+/// Find the span of a top-level `scopes` property (including any chained
+/// `{ ... }` object amendments).
+fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut line_start = true;
+    let mut in_scopes = false;
+    let mut saw_equals = false;
+    let mut first_open_brace: Option<usize> = None;
+    let mut scopes_body_started = false;
+    let mut last_scopes_close: Option<usize> = None;
+
+    while i < bytes.len() {
+        // Skip line comments.
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip block comments.
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Skip string literals (single-line and triple-quoted).
+        if bytes[i] == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                i += 3;
+                while i + 2 < bytes.len()
+                    && !(bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"')
+                {
+                    i += 1;
+                }
+                i = (i + 3).min(bytes.len());
+            } else {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            line_start = false;
+            continue;
+        }
+
+        if depth == 0 && last_scopes_close.is_some() {
+            if bytes[i].is_ascii_whitespace() {
+                if bytes[i] == b'\n' {
+                    line_start = true;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                // Chained amendment `{ ... }` belonging to the same `scopes` property.
+                depth = 1;
+                in_scopes = true;
+                scopes_body_started = true;
+                i += 1;
+                line_start = false;
+                continue;
+            }
+            return Some(ScopesSpan {
+                open_brace: first_open_brace?,
+                close_end: last_scopes_close?,
+                is_amendment_block: !saw_equals,
+            });
+        }
+
+        if depth == 0 && line_start {
+            if bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if src[i..].starts_with("scopes") {
+                let after = i + "scopes".len();
+                let next_ok = bytes
+                    .get(after)
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'{'));
+                if next_ok {
+                    in_scopes = true;
+                    saw_equals = false;
+                    first_open_brace = None;
+                    scopes_body_started = false;
+                    i = after;
+                    line_start = false;
+                    continue;
+                }
+            }
+            line_start = false;
+        }
+
+        match bytes[i] {
+            b'=' if in_scopes && !scopes_body_started => {
+                saw_equals = true;
+            }
+            b'{' => {
+                if in_scopes && first_open_brace.is_none() {
+                    first_open_brace = Some(i);
+                }
+                depth += 1;
+                if in_scopes {
+                    scopes_body_started = true;
+                }
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if in_scopes && scopes_body_started && depth == 0 {
+                    last_scopes_close = Some(i + 1);
+                    in_scopes = false;
+                }
+            }
+            b'\n' => {
+                line_start = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Some(ScopesSpan {
+        open_brace: first_open_brace?,
+        close_end: last_scopes_close?,
+        is_amendment_block: !saw_equals,
+    })
+}
+
+fn render_runner_env_scope_body(
     scope: &str,
+    scope_exists: bool,
     id: &str,
     secret: &str,
     env: &str,
@@ -395,18 +615,23 @@ fn render_runner_env_append(
         .and_then(|s| s.strip_suffix(".age"))
         .unwrap_or(id);
     let scope_lit = pkl::string_literal(scope);
-    format!(
-        "\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {{\n  [{scope_lit}] = (scopes[{scope_lit}]) {{\n    encrypted = (scopes[{scope_lit}].encrypted) {{\n      [{}] = new S.EncryptedSecret {{\n        source = new S.Source {{ kind = \"module\"; name = {}; relative = {} }}\n        runnerFileEnv = new Listing {{ new S.RunnerFileEnvTarget {{ env = {}; instances = new Listing {{ {} }} }} }}\n      }}\n    }}\n  }}\n}}\n",
-        pkl::string_literal(id),
-        pkl::string_literal(source_name),
-        pkl::string_literal(secret),
-        pkl::string_literal(env),
-        instances
-            .iter()
-            .map(|v| pkl::string_literal(v))
-            .collect::<Vec<_>>()
-            .join("; ")
-    )
+    let id_lit = pkl::string_literal(id);
+    let source_lit = pkl::string_literal(source_name);
+    let secret_lit = pkl::string_literal(secret);
+    let env_lit = pkl::string_literal(env);
+    let instances_list = instances
+        .iter()
+        .map(|v| pkl::string_literal(v))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let entry = format!(
+        "      [{id_lit}] = new S.EncryptedSecret {{\n        source = new S.Source {{ kind = \"module\"; name = {source_lit}; relative = {secret_lit} }}\n        runnerFileEnv = new Listing {{ new S.RunnerFileEnvTarget {{ env = {env_lit}; instances = new Listing {{ {instances_list} }} }} }}\n      }}"
+    );
+    if scope_exists {
+        format!("  [{scope_lit}] {{\n    encrypted {{\n{entry}\n    }}\n  }}\n")
+    } else {
+        format!("  [{scope_lit}] = new S.EnvRegistry {{\n    encrypted {{\n{entry}\n    }}\n  }}\n")
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -823,15 +1048,137 @@ mod tests {
         assert!(legacy_nix.contains("canPersonalPcEnv = "));
         assert!(!legacy_nix.contains("sharedPersonalPcEnv = "));
 
-        let block = render_runner_env_append(
+        let block = render_runner_env_scope_body(
             "team",
+            true,
             "ci-token",
             "age/secrets/modules/ci/token.age",
             "CI_TOKEN_FILE",
             &["runnerA".to_string()],
         );
-        assert!(block.contains("[\"team\"] = (scopes[\"team\"])"));
+        assert!(block.contains("[\"team\"] {"));
         assert!(!block.contains("[\"can\"]"));
+
+        let new_scope_block = render_runner_env_scope_body(
+            "ops",
+            false,
+            "ops-token",
+            "age/secrets/modules/ops/token.age",
+            "OPS_TOKEN_FILE",
+            &["runnerA".to_string()],
+        );
+        assert!(new_scope_block.contains("[\"ops\"] = new S.EnvRegistry {"));
+        assert!(!new_scope_block.contains("scopes[\"ops\"]"));
+    }
+
+    #[test]
+    fn resolve_target_scope_preserves_legacy_can_default_and_disambiguates_generic() {
+        let legacy = SecretRegistry {
+            scopes: BTreeMap::from([
+                ("can".to_string(), EnvRegistry::default()),
+                ("shared".to_string(), EnvRegistry::default()),
+            ]),
+            can_personal_pc_env: Some(EnvRegistry::default()),
+            shared_personal_pc_env: Some(EnvRegistry::default()),
+        };
+        assert_eq!(resolve_target_scope(&legacy, None).unwrap(), "can");
+
+        let generic_multi = SecretRegistry {
+            scopes: BTreeMap::from([
+                ("alpha".to_string(), EnvRegistry::default()),
+                ("beta".to_string(), EnvRegistry::default()),
+            ]),
+            can_personal_pc_env: None,
+            shared_personal_pc_env: None,
+        };
+        assert!(resolve_target_scope(&generic_multi, None).is_err());
+        assert_eq!(
+            resolve_target_scope(&generic_multi, Some("beta")).unwrap(),
+            "beta"
+        );
+    }
+
+    #[test]
+    fn runner_env_add_evaluates_for_empty_new_existing_and_legacy_scopes() {
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let schema_str = schema.display();
+        let dir = tempfile::tempdir().unwrap();
+
+        for (file, header, initial, scope) in [
+            (
+                "empty.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "",
+                None,
+            ),
+            (
+                "new-named.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes = new { [\"team\"] = new S.EnvRegistry {} }\n",
+                Some("ops".to_string()),
+            ),
+            (
+                "existing.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes = new { [\"team\"] = new S.EnvRegistry {} }\n",
+                Some("team".to_string()),
+            ),
+            (
+                "amend-block.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "legacy-canix.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "scopes: Mapping<String, S.EnvRegistry> = new {\n  [\"can\"] = new S.EnvRegistry {}\n  [\"shared\"] = new S.EnvRegistry {}\n}\ncanPersonalPcEnv: S.EnvRegistry = scopes[\"can\"]\nsharedPersonalPcEnv: S.EnvRegistry = scopes[\"shared\"]\n",
+                None,
+            ),
+        ] {
+            let path = dir.path().join(file);
+            fs::write(&path, format!("{header}{initial}")).unwrap();
+            RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/modules/demo-token.age".to_string(),
+                instances: vec!["runnerA".to_string()],
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: scope.clone(),
+            }
+            .run()
+            .unwrap();
+            let loaded = load_registry(&path).unwrap();
+            let expected_scope = match (file, scope.as_deref()) {
+                ("legacy-canix.pkl", None) => "can",
+                (_, Some(s)) => s,
+                (_, None) => "default",
+            };
+            assert!(
+                loaded.scopes[expected_scope]
+                    .encrypted
+                    .contains_key("demo-token"),
+                "missing demo-token in {file} scope {expected_scope}"
+            );
+            // A second add into the same file must also evaluate cleanly.
+            RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "second-token".to_string(),
+                secret: "age/secrets/modules/second-token.age".to_string(),
+                instances: vec!["runnerB".to_string()],
+                env: "SECOND_TOKEN_FILE".to_string(),
+                scope: Some(expected_scope.to_string()),
+            }
+            .run()
+            .unwrap();
+            let loaded_twice = load_registry(&path).unwrap();
+            assert!(
+                loaded_twice.scopes[expected_scope]
+                    .encrypted
+                    .contains_key("second-token"),
+                "missing second-token in {file} scope {expected_scope}"
+            );
+        }
     }
 
     #[test]

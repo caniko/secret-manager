@@ -53,12 +53,22 @@ pub struct CliGuidance {
 }
 
 impl CliGuidance {
-    /// Generic standalone CLI guidance using `secret-manager` and `agenix`.
+    /// Generic standalone CLI guidance without consumer-specific command names.
     pub fn generic() -> Self {
         Self {
             onboard_command: "secret-manager release-signing onboard".to_string(),
             sync_command: "secret-manager sync".to_string(),
             pending_action: DEFAULT_PENDING_ACTION.to_string(),
+        }
+    }
+
+    /// Legacy `canix` CLI guidance retained for backwards-compatible callers of
+    /// the unparameterized entry points.
+    pub fn legacy_canix() -> Self {
+        Self {
+            onboard_command: "canix secret release-signing onboard".to_string(),
+            sync_command: "canix secret sync".to_string(),
+            pending_action: PENDING_ACTION.to_string(),
         }
     }
 }
@@ -174,7 +184,7 @@ pub fn plan(
         all,
         rotate,
         exists,
-        &CliGuidance::default(),
+        &CliGuidance::legacy_canix(),
     )
 }
 
@@ -419,7 +429,7 @@ impl OnboardReport {
 
     /// One-line summary of failed and delivery-incomplete repositories.
     pub fn failure_summary(&self) -> String {
-        self.failure_summary_with_guidance(&CliGuidance::default())
+        self.failure_summary_with_guidance(&CliGuidance::legacy_canix())
     }
 
     /// [`Self::failure_summary`] parameterized over consumer-specific [`CliGuidance`].
@@ -510,7 +520,7 @@ impl RepoReport {
         action: &'static str,
         error: &anyhow::Error,
     ) -> Self {
-        Self::failed_with_guidance(project, repo, action, error, &CliGuidance::default())
+        Self::failed_with_guidance(project, repo, action, error, &CliGuidance::legacy_canix())
     }
 
     /// [`Self::failed`] parameterized over consumer-specific [`CliGuidance`].
@@ -599,7 +609,7 @@ pub fn repository_report(
         installed_public_key,
         delivered,
         extra,
-        &CliGuidance::default(),
+        &CliGuidance::legacy_canix(),
     )
 }
 
@@ -680,7 +690,7 @@ pub fn failed_report(
     action: &'static str,
     error: &anyhow::Error,
 ) -> RepoReport {
-    failed_report_with_guidance(project, action, error, &CliGuidance::default())
+    failed_report_with_guidance(project, action, error, &CliGuidance::legacy_canix())
 }
 
 /// [`failed_report`] parameterized over consumer-specific [`CliGuidance`].
@@ -723,7 +733,7 @@ pub fn onboard_all(
         encryptor,
         public_key_out,
         forge,
-        &CliGuidance::default(),
+        &CliGuidance::legacy_canix(),
     )
 }
 
@@ -773,7 +783,7 @@ pub fn onboard_one(
         encryptor,
         public_key_out,
         forge,
-        &CliGuidance::default(),
+        &CliGuidance::legacy_canix(),
     )
 }
 
@@ -2191,18 +2201,37 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = project("caniko/demo", true);
 
-        let generic = CliGuidance::default();
+        let generic = CliGuidance::generic();
         assert!(!generic.onboard_command.contains("canix"));
         assert!(!generic.sync_command.contains("canix"));
         assert!(!generic.pending_action.contains("canix"));
 
-        let keep_generic = repository_report(
+        // Existing unparameterized entry points preserve legacy Canix commands
+        // until embedders switch to `*_with_guidance`.
+        let keep_legacy = repository_report(
             root.path(),
             &project,
             "keep",
             None,
             Delivered::default(),
             None,
+        );
+        assert!(
+            keep_legacy
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("canix secret sync")
+        );
+
+        let keep_generic = repository_report_with_guidance(
+            root.path(),
+            &project,
+            "keep",
+            None,
+            Delivered::default(),
+            None,
+            &generic,
         );
         assert!(
             keep_generic

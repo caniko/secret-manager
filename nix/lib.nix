@@ -1,4 +1,7 @@
-{lib}: let
+{
+  lib,
+  defaultSecretManager ? null,
+}: let
   secretFileName = name: builtins.replaceStrings ["-"] ["_"] name;
 
   # Normalize agenix-rekey generator `deps` (passed in the same shape as
@@ -47,9 +50,17 @@
       if depVars != null
       then builtins.length depVars
       else expectedDeps;
+
+    checkVars = vars:
+      assert lib.assertMsg (builtins.all validShellIdent vars)
+      "secret-manager.lib.mkDependentGenerator (${name}): dependency variable names must be valid POSIX shell identifiers";
+      assert lib.assertMsg (builtins.length (lib.unique vars) == builtins.length vars)
+      "secret-manager.lib.mkDependentGenerator (${name}): dependency variable names must be unique";
+      assert lib.assertMsg (!withTempDir || !(builtins.elem "tmp" vars))
+      "secret-manager.lib.mkDependentGenerator (${name}): dependency variable name `tmp` collides with withTempDir"; vars;
   in
-    assert lib.assertMsg (effectiveVars == null || builtins.all validShellIdent effectiveVars)
-    "secret-manager.lib.mkDependentGenerator (${name}): dependency variable names must be valid POSIX shell identifiers";
+    assert lib.assertMsg (effectiveVars == null || (checkVars effectiveVars) == effectiveVars)
+    "secret-manager.lib.mkDependentGenerator (${name}): invalid dependency variable names";
     assert lib.assertMsg (expectedCount == null || (builtins.isInt expectedCount && expectedCount >= 1))
     "secret-manager.lib.mkDependentGenerator (${name}): expectedDeps must be a positive integer or null";
       args @ {
@@ -61,10 +72,11 @@
       }: let
         depList = normalizeGeneratorDeps deps;
         depCount = builtins.length depList;
-        vars =
+        vars = checkVars (
           if effectiveVars != null
           then effectiveVars
-          else builtins.genList (i: "dep_${toString (i + 1)}") depCount;
+          else builtins.genList (i: "dep_${toString (i + 1)}") depCount
+        );
 
         countOk =
           if expectedCount != null
@@ -78,24 +90,23 @@
           then "${name}: depend on exactly ${toString expectedCount} ${depLabel} secrets"
           else "${name}: depend on at least one ${depLabel} secret";
 
+        # Inline escaped dependency paths directly so no internal shell path
+        # variables can collide with caller-chosen `depVars`.
         decryptOne = idx: dep: let
           varName = builtins.elemAt vars idx;
-          depFileVar =
-            if depCount == 1
-            then "dep"
-            else "dep_${toString (idx + 1)}";
-          depRef = "$" + depFileVar;
           varRef = "$" + varName;
+          escapedFile = lib.escapeShellArg dep.file;
+          missingMsg = lib.escapeShellArg "${name}: ${depLabel} secret ${dep.file} is missing; run `${rotateCommand}` on it first";
+          emptyMsg = lib.escapeShellArg "${name}: ${depLabel} secret ${dep.file} decrypted to nothing";
         in ''
-          ${depFileVar}=${lib.escapeShellArg dep.file}
-          if [ ! -s "${depRef}" ]; then
-            echo ${lib.escapeShellArg "${name}: ${depLabel} secret "}"${depRef}"${lib.escapeShellArg " is missing; run `"}${lib.escapeShellArg rotateCommand}${lib.escapeShellArg "` on it first"} >&2
+          if [ ! -s ${escapedFile} ]; then
+            echo ${missingMsg} >&2
             exit 1
           fi
-          ${varName}=$(${decrypt} "${depRef}") || exit 1
+          ${varName}=$(${decrypt} ${escapedFile}) || exit 1
           ${lib.optionalString (!allowEmpty) ''
             if [ -z "${varRef}" ]; then
-              echo ${lib.escapeShellArg "${name}: ${depLabel} secret "}"${depRef}"${lib.escapeShellArg " decrypted to nothing"} >&2
+              echo ${emptyMsg} >&2
               exit 1
             fi
           ''}
@@ -128,7 +139,7 @@
         '';
 
   resolveGeneratorScript = {
-    name,
+    context,
     generator,
     algorithm,
     length,
@@ -140,7 +151,7 @@
     else if builtins.isString generator
     then
       if generator == ""
-      then throw "mkSecret ${name}: generator name must not be empty"
+      then throw "${context}: generator name must not be empty"
       else if generator == "passphrase" || generator == "strong-passphrase"
       then
         if length == 32
@@ -149,16 +160,55 @@
         then "strong-passphrase-48"
         else if length == 64
         then "strong-passphrase-64"
-        else throw "mkSecret ${name}: passphrase length must be 32|48|64"
+        else throw "${context}: passphrase length must be 32|48|64"
       else if generator == "ssh-key" || generator == "ssh-ed25519"
       then
         if algorithm == "ed25519"
         then "ssh-ed25519-pub"
         else if algorithm == "rsa"
         then "ssh-rsa-pub"
-        else throw "mkSecret ${name}: ssh algorithm must be ed25519|rsa"
+        else throw "${context}: ssh algorithm must be ed25519|rsa"
       else generator
-    else throw "mkSecret ${name}: generator must be a string, function, attrset, or null";
+    else throw "${context}: generator must be a string, function, attrset, or null";
+
+  # Shared generator normalization and dependency conflict validation used by
+  # both `mkSecret` and `mkRuntimeSecretFile`.
+  normalizeSecretGenerator = {
+    context,
+    generator,
+    algorithm,
+    length,
+    dependencies,
+  }: let
+    isAttrs = builtins.isAttrs generator;
+    rawScript =
+      if isAttrs
+      then generator.script or (throw "${context}: generator attrset must set `script`")
+      else generator;
+    script = resolveGeneratorScript {
+      inherit context algorithm length;
+      generator = rawScript;
+    };
+    config =
+      if generator == null
+      then
+        if dependencies != null
+        then throw "${context}: `dependencies` requires `generator`"
+        else null
+      else if isAttrs
+      then
+        if dependencies != null && generator ? dependencies
+        then throw "${context}: set `dependencies` either on `generator.dependencies` or as top-level `dependencies`, not both"
+        else
+          generator
+          // {inherit script;}
+          // lib.optionalAttrs (dependencies != null) {inherit dependencies;}
+      else
+        {inherit script;}
+        // lib.optionalAttrs (dependencies != null) {inherit dependencies;};
+  in {
+    inherit script config;
+  };
 
   mkSecret = {
     name,
@@ -212,35 +262,12 @@
 
     secretPath = config.age.secrets.${name}.path;
 
-    generatorIsAttrs = builtins.isAttrs generator;
-
-    rawGeneratorScript =
-      if generatorIsAttrs
-      then generator.script or (throw "mkSecret ${name}: generator attrset must set `script`")
-      else generator;
-
-    generatorScript = resolveGeneratorScript {
-      inherit name algorithm length;
-      generator = rawGeneratorScript;
+    normalizedGenerator = normalizeSecretGenerator {
+      context = "mkSecret ${name}";
+      inherit generator algorithm length dependencies;
     };
-
-    generatorConfig =
-      if generator == null
-      then
-        if dependencies != null
-        then throw "mkSecret ${name}: `dependencies` requires `generator`"
-        else null
-      else if generatorIsAttrs
-      then
-        if dependencies != null && generator ? dependencies
-        then throw "mkSecret ${name}: set `dependencies` either on `generator.dependencies` or as top-level `dependencies`, not both"
-        else
-          generator
-          // {script = generatorScript;}
-          // lib.optionalAttrs (dependencies != null) {inherit dependencies;}
-      else
-        {script = generatorScript;}
-        // lib.optionalAttrs (dependencies != null) {inherit dependencies;};
+    generatorScript = normalizedGenerator.script;
+    generatorConfig = normalizedGenerator.config;
 
     mergedSettings =
       (
@@ -442,18 +469,27 @@
     // optionalStack "system" system
     // optionalStack "forgejo" forgejo;
 
+  sharedSystemDirs = ["/" "/run" "/etc" "/var" "/tmp" "/var/lib"];
+
   # Generic private runtime secret-file helper for Paradigm 2 owned flakes.
   #
-  # Materializes a private regular file via `systemd.tmpfiles.settings` (`C+`)
-  # with private defaults (`0400` file, `0700` dir or `0750` when `owner != group`),
-  # avoiding world-readable `0444` runner defaults. When `source` (rekeyFile) is
-  # supplied, also declares `age.secrets.${secretName}`.
+  # - When `source` (rekeyFile) is provided, declares `age.secrets.${secretName}`
+  #   with `path` and `symlink = false` so agenix writes and atomically updates
+  #   a private regular file directly at `path` on every activation/rotation.
+  # - When `source` is omitted (`source == null`), copies an external runtime
+  #   file from `sourcePath` using an atomic `install` + `mv` systemd oneshot
+  #   service (`pkgs` required) so rotations always replace the destination.
+  # - Managing a dedicated parent directory via tmpfiles is opt-in
+  #   (`manageDir ? false`) so existing shared directories like `/run` are never
+  #   re-permissioned.
   mkRuntimeSecretFile = {
     name,
     path,
     source ? null,
     secretName ? name,
     sourcePath ? null,
+    pkgs ? null,
+    services ? [],
     generator ? null,
     algorithm ? "ed25519",
     length ? 32,
@@ -466,7 +502,7 @@
     dirMode ? null,
     dir ? builtins.dirOf path,
     tmpfilesName ? "10-secret-manager-${name}",
-    manageDir ? true,
+    manageDir ? false,
   }: let
     pathStr = toString path;
     dirStr = toString dir;
@@ -483,53 +519,28 @@
 
     validMode = m: builtins.isString m && builtins.match "[0-7]{3,4}" m != null;
 
-    generatorIsAttrs = builtins.isAttrs generator;
-    rawGeneratorScript =
-      if generatorIsAttrs
-      then generator.script or (throw "mkRuntimeSecretFile ${name}: generator attrset must set `script`")
-      else generator;
-    generatorScript = resolveGeneratorScript {
-      inherit name algorithm length;
-      generator = rawGeneratorScript;
+    normalizedGenerator = normalizeSecretGenerator {
+      context = "mkRuntimeSecretFile ${name}";
+      inherit generator algorithm length dependencies;
     };
-    generatorConfig =
-      if generator == null
-      then
-        if dependencies != null
-        then throw "mkRuntimeSecretFile ${name}: `dependencies` requires `generator`"
-        else null
-      else if generatorIsAttrs
-      then
-        if dependencies != null && generator ? dependencies
-        then throw "mkRuntimeSecretFile ${name}: set `dependencies` either on `generator.dependencies` or as top-level `dependencies`, not both"
-        else
-          generator
-          // {script = generatorScript;}
-          // lib.optionalAttrs (dependencies != null) {inherit dependencies;}
-      else
-        {script = generatorScript;}
-        // lib.optionalAttrs (dependencies != null) {inherit dependencies;};
+    generatorConfig = normalizedGenerator.config;
 
-    tmpfilesRules =
-      lib.optionalAttrs manageDir {
+    dirTmpfilesConfig = lib.optionalAttrs manageDir {
+      systemd.tmpfiles.settings.${tmpfilesName} = {
         ${dirStr}.d = {
           mode = effectiveDirMode;
           user = owner;
           inherit group;
         };
-      }
-      // {
-        ${pathStr}."C+" = {
-          argument = effectiveSourcePath;
-          inherit mode group;
-          user = owner;
-        };
       };
+    };
 
     ageConfig = lib.optionalAttrs (source != null) {
       age.secrets.${secretName} = lib.filterAttrs (_: v: v != null) ({
           name = lib.mkDefault (secretFileName secretName);
           rekeyFile = source;
+          path = pathStr;
+          symlink = false;
           inherit owner group mode intermediary;
         }
         // lib.optionalAttrs (generatorConfig != null) {
@@ -537,6 +548,43 @@
         }
         // lib.optionalAttrs (settings != null) {
           inherit settings;
+        });
+    };
+
+    copyUnit = "secret-manager-runtime-file-${name}";
+    copyServiceConfig = lib.optionalAttrs (source == null) {
+      systemd.services =
+        {
+          ${copyUnit} = {
+            description = "Materialize private runtime secret file ${name}";
+            after = lib.optionals manageDir ["systemd-tmpfiles-setup.service"];
+            wantedBy = ["multi-user.target"] ++ map (s: "${s}.service") services;
+            before = map (s: "${s}.service") services;
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            script = ''
+              set -eu
+              umask 077
+              dir=${lib.escapeShellArg dirStr}
+              dst=${lib.escapeShellArg pathStr}
+              src=${lib.escapeShellArg effectiveSourcePath}
+              if [ -L "$dst" ]; then
+                echo "mkRuntimeSecretFile(${name}): refusing to replace symlink $dst" >&2
+                exit 1
+              fi
+              tmp=$(${pkgs.coreutils}/bin/mktemp "$dir/.${name}.XXXXXX")
+              trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
+              ${pkgs.coreutils}/bin/install -m ${lib.escapeShellArg mode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$src" "$tmp"
+              ${pkgs.coreutils}/bin/mv -f -- "$tmp" "$dst"
+              trap - EXIT
+            '';
+          };
+        }
+        // lib.genAttrs services (_: {
+          after = ["${copyUnit}.service"];
+          requires = ["${copyUnit}.service"];
         });
     };
   in
@@ -548,19 +596,22 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): sourcePath must be an absolute runtime path, not in ${builtins.storeDir}";
     assert lib.assertMsg (lib.hasPrefix "/" dirStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): dir must be an absolute path";
+    assert lib.assertMsg (!manageDir || !(builtins.elem dirStr sharedSystemDirs))
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true refuses shared system directory `${dirStr}`";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validMode effectiveDirMode)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string"; {
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string";
+    assert lib.assertMsg (source != null || (sourcePath != null && pkgs != null))
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): when `source` is omitted, pass both `sourcePath` and `pkgs` for atomic replacement"; {
       path = pathStr;
       dir = dirStr;
       inherit secretName tmpfilesName;
-      sourcePath = effectiveSourcePath;
-      config =
-        ageConfig
-        // {
-          systemd.tmpfiles.settings.${tmpfilesName} = tmpfilesRules;
-        };
+      sourcePath =
+        if source != null
+        then pathStr
+        else effectiveSourcePath;
+      config = ageConfig // dirTmpfilesConfig // copyServiceConfig;
     };
 
   # Pure path-only systemd `LoadCredential` / `%d/<name>` binding helper.
@@ -734,7 +785,7 @@
   };
 in {
   mkAgenixStreamEncryptor = import ./stream-encryptor.nix;
-  mkTokenImportApp = import ./token-import.nix;
+  mkTokenImportApp = import ./token-import.nix {inherit defaultSecretManager;};
   mkGenerators = import ./generators.nix {
     inherit lib mkDependentGenerator;
   };

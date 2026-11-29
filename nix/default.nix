@@ -40,7 +40,10 @@ nix-manager-core.lib.mkManagerOutputs {
   }: let
     module = import ./module.nix;
     collectLib = import ./collect.nix {inherit lib;};
-    secretLib = import ./lib.nix {inherit lib;};
+    secretLib = import ./lib.nix {
+      inherit lib;
+      defaultSecretManager = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    };
 
     # cargo-binstall archives. The crate is Linux-only (libc PDEATHSIG, /proc
     # cgroup swap checks, logind inhibitors) and uses std::os::unix, so the
@@ -330,19 +333,25 @@ nix-manager-core.lib.mkManagerOutputs {
         group = "nexus";
       };
 
-      runtimeSharedGroup = secretLib.mkRuntimeSecretFile {
+      runtimeManagedDir = secretLib.mkRuntimeSecretFile {
+        name = "nexus-managed";
+        path = "/run/nexus/token";
+        source = "age/secrets/nexus_token.age";
+        owner = "root";
+        group = "nexus";
+        mode = "0440";
+        manageDir = true;
+      };
+
+      runtimeExternalCopy = secretLib.mkRuntimeSecretFile {
         name = "hub-token";
         path = "/run/hub/token";
         sourcePath = "/run/agenix/hub_token";
+        inherit pkgs;
         owner = "root";
         group = "hub";
         mode = "0440";
-      };
-
-      runtimeNoDir = secretLib.mkRuntimeSecretFile {
-        name = "existing-dir-token";
-        path = "/run/existing/token";
-        manageDir = false;
+        services = ["hub"];
       };
 
       cred = secretLib.mkCredentialBinding {
@@ -367,7 +376,8 @@ nix-manager-core.lib.mkManagerOutputs {
       };
       normNull = secretLib.normalizeGeneratorDeps null;
 
-      # mkDependentGenerator supports single and multi-dep generators.
+      # mkDependentGenerator supports single and multi-dep generators without
+      # shell variable collisions (including caller var named `dep_2`).
       fakeDecrypt = pkgs.writeShellScript "fake-dep-decrypt" ''
         echo "$@" >> "$DECRYPT_LOG"
         exec ${pkgs.coreutils}/bin/cat "$@"
@@ -375,12 +385,12 @@ nix-manager-core.lib.mkManagerOutputs {
       pairGen = secretLib.mkDependentGenerator {
         name = "example-pair";
         depLabel = "input";
-        depVars = ["left" "right"];
+        depVars = ["dep_2" "right"];
         rotateCommand = "example rotate";
         withTempDir = true;
         script = {pkgs, ...}: ''
           test -d "$tmp" || exit 1
-          ${pkgs.coreutils}/bin/printf '%s:%s\n' "$left" "$right"
+          ${pkgs.coreutils}/bin/printf '%s:%s\n' "$dep_2" "$right"
         '';
       };
       pairScript = pkgs.writeText "example-pair" (pairGen {
@@ -392,15 +402,26 @@ nix-manager-core.lib.mkManagerOutputs {
         decrypt = "${fakeDecrypt}";
       });
 
-      # Real rage-backed mkTokenImportApp check.
+      # Verify default mkTokenImportApp wires self's secret-manager package, and
+      # verify wrapper argument/stdin forwarding (including NUL bytes) in-sandbox
+      # where logind/cgroup protection is unavailable.
       rageEncryptor = pkgs.writeShellScript "test-agenix-encryptor" ''
         [ "''${1:-}" = "encrypt" ] || exit 2
         shift
         exec ${pkgs.rage}/bin/rage --encrypt -r "$(cat "$TEST_RECIPIENT_FILE")" "$@"
       '';
-      tokenImportApp = secretLib.mkTokenImportApp {
+      defaultTokenImportApp = secretLib.mkTokenImportApp {
         inherit pkgs;
         encryptor = rageEncryptor;
+      };
+      stubSecretManager = pkgs.writeShellScriptBin "secret-manager" ''
+        printf '%s\n' "$@" > "$ARGS_LOG"
+        cat > "$STDIN_CAPTURE"
+      '';
+      stubTokenImportApp = secretLib.mkTokenImportApp {
+        inherit pkgs;
+        encryptor = rageEncryptor;
+        secretManager = stubSecretManager;
       };
     in
       assert evaluated.age.secrets.custom-string-gen.generator
@@ -431,20 +452,15 @@ nix-manager-core.lib.mkManagerOutputs {
       assert evaluated.age.secrets.shared-custom.intermediary == false;
       assert runtimeDefault.path == "/run/nexus/token";
       assert runtimeDefault.dir == "/run/nexus";
+      assert runtimeDefault.config.age.secrets.nexus-token.path == "/run/nexus/token";
+      assert runtimeDefault.config.age.secrets.nexus-token.symlink == false;
       assert runtimeDefault.config.age.secrets.nexus-token.mode == "0400";
       assert runtimeDefault.config.age.secrets.nexus-token.owner == "nexus";
-      assert runtimeDefault.config.systemd.tmpfiles.settings."10-secret-manager-nexus-token"."/run/nexus".d.mode == "0700";
-      assert runtimeDefault.config.systemd.tmpfiles.settings."10-secret-manager-nexus-token"."/run/nexus/token"."C+"
-      == {
-        argument = "/run/agenix/nexus_token";
-        mode = "0400";
-        user = "nexus";
-        group = "nexus";
-      };
-      assert !(runtimeSharedGroup.config ? age);
-      assert runtimeSharedGroup.config.systemd.tmpfiles.settings."10-secret-manager-hub-token"."/run/hub".d.mode == "0750";
-      assert runtimeSharedGroup.config.systemd.tmpfiles.settings."10-secret-manager-hub-token"."/run/hub/token"."C+".mode == "0440";
-      assert !(runtimeNoDir.config.systemd.tmpfiles.settings."10-secret-manager-existing-dir-token" ? "/run/existing");
+      assert !(runtimeDefault.config ? systemd);
+      assert runtimeManagedDir.config.systemd.tmpfiles.settings."10-secret-manager-nexus-managed"."/run/nexus".d.mode == "0750";
+      assert !(runtimeExternalCopy.config ? age);
+      assert runtimeExternalCopy.config.systemd.services ? "secret-manager-runtime-file-hub-token";
+      assert runtimeExternalCopy.config.systemd.services.hub.requires == ["secret-manager-runtime-file-hub-token.service"];
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";
@@ -454,10 +470,11 @@ nix-manager-core.lib.mkManagerOutputs {
       assert normList == [depA depB];
       assert normAttrs == [depA depB];
       assert normNull == [];
-      assert tokenImportApp.type == "app";
-        pkgs.runCommand "secret-manager-paradigm2-helpers" {nativeBuildInputs = [pkgs.rage];} ''
+      assert defaultTokenImportApp.type == "app";
+      assert stubTokenImportApp.type == "app";
+        pkgs.runCommand "secret-manager-paradigm2-helpers" {} ''
           export DECRYPT_LOG="$PWD/decrypt.log"
-          # mkDependentGenerator multi-dep checks
+          # mkDependentGenerator multi-dep checks (including `dep_2` var name)
           rm -f a.age b.age
           if ${lib.getExe pkgs.bash} ${pairScript} </dev/null 2>err; then
             echo "mkDependentGenerator: succeeded with missing dependency" >&2
@@ -476,42 +493,23 @@ nix-manager-core.lib.mkManagerOutputs {
           [ "$combined" = "alpha:beta" ]
           [ "$(wc -l < "$DECRYPT_LOG")" = "2" ]
 
-          # mkTokenImportApp checks with real rage encryption
-          rage-keygen -o identity.key 2>/dev/null
-          rage-keygen -y identity.key > recipient.pub
-          export TEST_RECIPIENT_FILE="$PWD/recipient.pub"
+          # Verify default app builds and references secret-manager import-token
+          test -x ${defaultTokenImportApp.program}
+          grep -qF 'import-token --encryptor' ${defaultTokenImportApp.program}
 
-          secret_val="super-secret-app-token-12345"
-          printf '%s\n' "$secret_val" | ${tokenImportApp.program} --out sub/token.age >out.log 2>err.log
-          [ -f sub/token.age ]
-          [ "$(stat -c '%a' sub/token.age)" = "600" ]
-          ! grep -qF "$secret_val" sub/token.age
-          ! grep -qF "$secret_val" out.log
-          ! grep -qF "$secret_val" err.log
-          [ "$(rage --decrypt -i identity.key sub/token.age)" = "$secret_val" ]
-
-          # Refuses overwriting without --rotate
-          if printf 'other\n' | ${tokenImportApp.program} --out sub/token.age 2>/dev/null; then
-            echo "import-token: overwrote existing ciphertext without --rotate" >&2
-            exit 1
-          fi
-          [ "$(rage --decrypt -i identity.key sub/token.age)" = "$secret_val" ]
-
-          # Replaces atomically with --rotate and --raw preserves trailing newline
-          printf 'rotated-val\n' | ${tokenImportApp.program} --out sub/token.age --rotate --raw 2>/dev/null
-          [ "$(rage --decrypt -i identity.key sub/token.age | wc -c)" = "12" ]
-
-          # Rejects empty stdin and symlinks
-          if printf "" | ${tokenImportApp.program} --out empty.age 2>/dev/null; then
-            echo "import-token: accepted empty stdin" >&2
-            exit 1
-          fi
-          [ ! -e empty.age ]
-          ln -s sub/token.age link.age
-          if printf 'nope\n' | ${tokenImportApp.program} --out link.age --rotate 2>/dev/null; then
-            echo "import-token: followed symlink" >&2
-            exit 1
-          fi
+          # Verify mkTokenImportApp forwards encryptor, args, and raw NUL-containing stdin untouched
+          export ARGS_LOG="$PWD/args.log"
+          export STDIN_CAPTURE="$PWD/stdin.raw"
+          printf 'left\0right\n' > raw.in
+          ${stubTokenImportApp.program} --out sub/token.age --rotate --raw < raw.in
+          cmp -s raw.in "$STDIN_CAPTURE"
+          grep -qx 'import-token' "$ARGS_LOG"
+          grep -qx -- '--encryptor' "$ARGS_LOG"
+          grep -qx -- '${rageEncryptor}' "$ARGS_LOG"
+          grep -qx -- '--out' "$ARGS_LOG"
+          grep -qx -- 'sub/token.age' "$ARGS_LOG"
+          grep -qx -- '--rotate' "$ARGS_LOG"
+          grep -qx -- '--raw' "$ARGS_LOG"
 
           touch "$out"
         '';

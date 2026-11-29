@@ -51,8 +51,10 @@ pub struct ImportTokenArgs {
     #[arg(long)]
     pub no_stage: bool,
 
-    /// Agenix attribute name of the secret; stages only its rekeyed copies.
-    #[arg(long)]
+    /// Effective agenix secret filename stem (`age.secrets.<attr>.name`,
+    /// matching `*-<STEM>.age` under `age/rekeyed/`); stages only its rekeyed
+    /// copies.
+    #[arg(long, value_name = "STEM")]
     pub secret: Option<String>,
 
     /// Record when the token expires (`YYYY-MM-DD` or `never`) in `.meta.toml`.
@@ -101,26 +103,26 @@ impl ImportTokenArgs {
                 encryptor.encrypt_new(&out, &payload)
             }
             .with_context(|| format!("encrypting {}", out.display()))?;
+            drop(payload);
             crate::meta::stamp_rotation(&out, self.expires.as_deref())?;
+
+            stage_source(&store.root, &rel, self.no_stage)?;
+            let sidecar = crate::meta::sidecar_path(&out);
+            if let Ok(sidecar_rel) = sidecar.strip_prefix(&store.root)
+                && sidecar.exists()
+            {
+                stage_source(&store.root, sidecar_rel, self.no_stage)?;
+            }
+
+            if self.no_rekey {
+                eprintln!("skipped rekey — run `agenix rekey -a` before deploying.");
+            } else if let Some(secret) = &self.secret {
+                distribute_named(&store.root, &rel, secret, self.no_stage)?;
+            } else {
+                distribute(&store.root, &rel, self.no_stage)?;
+            }
             Ok(out)
         })?;
-        drop(payload);
-
-        stage_source(&store.root, &rel, self.no_stage)?;
-        let sidecar = crate::meta::sidecar_path(&out);
-        if let Ok(sidecar_rel) = sidecar.strip_prefix(&store.root)
-            && sidecar.exists()
-        {
-            stage_source(&store.root, sidecar_rel, self.no_stage)?;
-        }
-
-        if self.no_rekey {
-            eprintln!("skipped rekey — run `agenix rekey -a` before deploying.");
-        } else if let Some(secret) = &self.secret {
-            distribute_named(&store.root, &rel, secret, self.no_stage)?;
-        } else {
-            distribute(&store.root, &rel, self.no_stage)?;
-        }
 
         eprintln!("encrypted token stored: {}", out.display());
         Ok(())
@@ -234,14 +236,14 @@ mod tests {
         assert!(!format!("{err:#}").contains("other"));
         assert_eq!(decrypt(&identity, &dest), b"app-minted-secret-token-xyz");
 
-        // Replaces atomically with --rotate and --raw preserves trailing newline
+        // Replaces atomically with --rotate and --raw preserves NUL bytes and trailing newline
         let mut rotate = args(root.path(), &encryptor, "age/secrets/app/token.age");
         rotate.rotate = true;
         rotate.raw = true;
         rotate
-            .import_from_reader(Cursor::new(b"rotated-token\n"))
+            .import_from_reader(Cursor::new(b"left\0right\n"))
             .unwrap();
-        assert_eq!(decrypt(&identity, &dest), b"rotated-token\n");
+        assert_eq!(decrypt(&identity, &dest), b"left\0right\n");
     }
 
     #[test]
