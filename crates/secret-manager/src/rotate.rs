@@ -707,9 +707,12 @@ pub(crate) fn stage_source(repo_root: &Path, rel: &Path, no_stage: bool) -> Resu
 /// Fail when git ignores any of `rels`: staging would then add the others and
 /// leave the index out of step with a rollback.
 fn refuse_ignored(repo_root: &Path, rels: &[&Path]) -> Result<()> {
+    // Prefix repo-relative paths with `./` so leading Git pathspec magic such
+    // as `:(top)...` is checked literally (`check-ignore` rejects `--literal-pathspecs`).
+    let literal_rels: Vec<PathBuf> = rels.iter().map(|rel| Path::new(".").join(rel)).collect();
     let status = store_command("git")
         .args(["check-ignore", "--"])
-        .args(rels)
+        .args(&literal_rels)
         .current_dir(repo_root)
         .stdout(std::process::Stdio::null())
         .status()

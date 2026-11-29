@@ -600,18 +600,34 @@
           inherit settings;
         });
     };
-    normalizeBase = p: lib.removeSuffix "/" (toString p);
-    isUnderBase = base: p: let
-      b = normalizeBase base;
+    normalizeAbsPath = p: let
+      raw = toString p;
+      segs = builtins.filter (s: s != "" && s != ".") (lib.splitString "/" raw);
+      resolved =
+        builtins.foldl' (
+          acc: seg:
+            if seg == ".."
+            then
+              if acc == []
+              then []
+              else lib.init acc
+            else acc ++ [seg]
+        ) []
+        segs;
     in
-      p == b || lib.hasPrefix "${b}/" p;
+      "/" + builtins.concatStringsSep "/" resolved;
+    isUnderBase = base: p: let
+      raw = toString base;
+      b = normalizeAbsPath raw;
+    in
+      !(lib.hasPrefix "/" raw) || b == "/" || p == b || lib.hasPrefix "${b}/" p;
 
     module = {config, ...}: let
-      secretsDir = normalizeBase (config.age.secretsDir or "/run/agenix");
-      secretsMountPoint = normalizeBase (config.age.secretsMountPoint or "/run/agenix.d");
+      secretsDir = normalizeAbsPath (config.age.secretsDir or "/run/agenix");
+      secretsMountPoint = normalizeAbsPath (config.age.secretsMountPoint or "/run/agenix.d");
       safeFromAgenix =
-        !(isUnderBase secretsDir pathStr)
-        && !(isUnderBase secretsMountPoint pathStr);
+        !(isUnderBase (config.age.secretsDir or "/run/agenix") pathStr)
+        && !(isUnderBase (config.age.secretsMountPoint or "/run/agenix.d") pathStr);
       guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not be under age.secretsDir (`${secretsDir}`) or age.secretsMountPoint (`${secretsMountPoint}`); agenix swaps generations and deletes `symlink = false` files written there; use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
     in
       {

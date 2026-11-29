@@ -545,7 +545,7 @@ nix-manager-core.lib.mkManagerOutputs {
               source = "age/secrets/bad.age";
             }).module {
               config.age = {
-                secretsDir = "/var/run/custom-agenix";
+                secretsDir = "/var/run//custom-agenix/.";
                 secretsMountPoint = "/var/run/custom-agenix.d";
               };
             }).age.secrets.bad-custom-agenix-dir.path).success;
