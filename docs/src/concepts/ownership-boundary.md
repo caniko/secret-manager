@@ -28,9 +28,13 @@ mechanics from both consumer data repositories and cooperating owned flakes.
     helper-owned `/run/secret-manager/<dir>` namespace via
     `systemd.tmpfiles.settings` (`0700` for `root`, `0710` with traversal via
     `group`/`dirGroup` for non-root services), without world-readable `0444`
-    runner defaults. Caller-managed parent directories (`manageDir = false`)
-    must uphold the same root-owned, non-writable invariant because `agenix`
-    writes and `chown`s the secret as `root`.
+    runner defaults. Place direct-file destinations outside `age.secretsDir`
+    (`/run/agenix`) and `age.secretsMountPoint` (`/run/agenix.d`) — either
+    under `/run/secret-manager/<service>/<file>` (`manageDir = true`) or in a
+    caller-managed root-owned runtime directory (`manageDir = false`) — because
+    agenix swaps and prunes its generation directories on activation. Caller-managed
+    parent directories must uphold the same root-owned, non-writable invariant
+    because `agenix` writes and `chown`s the secret as `root`.
   - `mkCredentialBinding`: pure path-only systemd `LoadCredential` and
     `%d/<name>` (`$CREDENTIALS_DIRECTORY/<name>`) binding helper that rejects
     Nix store paths.

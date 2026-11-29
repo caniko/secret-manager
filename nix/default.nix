@@ -525,6 +525,18 @@ nix-manager-core.lib.mkManagerOutputs {
             source = "age/secrets/bad.age";
             generator = {script = null;};
           }).config.age.secrets.bad-null-script.generator.script).success;
+      agenixDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-agenix-dir";
+          path = "/run/agenix/token";
+          source = "age/secrets/bad.age";
+        })).success;
+      agenixMountPointBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-agenix-mount";
+          path = "/run/agenix.d/1/token";
+          source = "age/secrets/bad.age";
+        })).success;
     in
       assert evaluated.age.secrets.custom-string-gen.generator
       == {
@@ -597,6 +609,8 @@ nix-manager-core.lib.mkManagerOutputs {
       assert credStoreRootBlocked;
       assert credDotNameBlocked;
       assert nullScriptGenBlocked;
+      assert agenixDirBlocked;
+      assert agenixMountPointBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

@@ -701,7 +701,7 @@ pub(crate) fn stage_source(repo_root: &Path, rel: &Path, no_stage: bool) -> Resu
     let rel = rel
         .to_str()
         .ok_or_else(|| anyhow!("non-utf8 secret path"))?;
-    run_child(repo_root, "git", ["add", rel])
+    run_child(repo_root, "git", ["--literal-pathspecs", "add", "--", rel])
 }
 
 /// Fail when git ignores any of `rels`: staging would then add the others and
@@ -840,7 +840,11 @@ fn stage_sources(repo_root: &Path, rels: &[&Path], no_stage: bool) -> Result<()>
         .iter()
         .map(|rel| rel.to_str().ok_or_else(|| anyhow!("non-utf8 secret path")))
         .collect::<Result<Vec<_>>>()?;
-    run_child(repo_root, "git", std::iter::once("add").chain(rels))
+    run_child(
+        repo_root,
+        "git",
+        ["--literal-pathspecs", "add", "--"].into_iter().chain(rels),
+    )
 }
 
 /// Content snapshot of status-listed files, keyed by repo-relative path.
@@ -938,7 +942,11 @@ pub(crate) fn distribute(repo_root: &Path, rel: &Path, no_stage: bool) -> Result
     fresh.sort();
     if !fresh.is_empty() {
         let refs: Vec<&str> = fresh.iter().filter_map(|p| p.to_str()).collect();
-        run_child(repo_root, "git", std::iter::once("add").chain(refs))?;
+        run_child(
+            repo_root,
+            "git",
+            ["--literal-pathspecs", "add", "--"].into_iter().chain(refs),
+        )?;
     }
     Ok(())
 }
@@ -986,7 +994,13 @@ pub(crate) fn distribute_named(
     );
     fresh.sort();
     if !no_stage && !fresh.is_empty() {
-        run_child(repo_root, "git", std::iter::once("add").chain(fresh))?;
+        run_child(
+            repo_root,
+            "git",
+            ["--literal-pathspecs", "add", "--"]
+                .into_iter()
+                .chain(fresh),
+        )?;
     }
     Ok(())
 }

@@ -522,7 +522,7 @@ fn update_and_validate_pkl_registry(
             &args.env,
             instances,
         );
-        let candidate = splice_scopes_amendment(current, &scope_body, path)?;
+        let candidate = splice_scopes_amendment(current, &scope_body, prefix, path)?;
 
         let mut temp = tempfile::Builder::new()
             .prefix(".secret-manager-registry-")
@@ -590,9 +590,14 @@ struct ScopesSpan {
 /// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
 /// so both official Pkl and `pklr` accept the updated module without duplicate
 /// `scopes` definitions, or append `scopes { ... }` when inheriting `scopes`.
-fn splice_scopes_amendment(current: &str, scope_body: &str, path: &Path) -> Result<String> {
+fn splice_scopes_amendment(
+    current: &str,
+    scope_body: &str,
+    class_prefix: &str,
+    path: &Path,
+) -> Result<String> {
     if let Some(span) = find_top_level_scopes_span(current, path)? {
-        let mut out = String::with_capacity(current.len() + scope_body.len() + 96);
+        let mut out = String::with_capacity(current.len() + scope_body.len() + 128);
         if span.is_amendment_block {
             out.push_str(&current[..span.open_brace]);
             out.push_str("= (super.scopes) ");
@@ -602,7 +607,7 @@ fn splice_scopes_amendment(current: &str, scope_body: &str, path: &Path) -> Resu
             if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
                 out.push(' ');
             }
-            out.push_str("Mapping ");
+            out.push_str(&format!("Mapping<String, {class_prefix}EnvRegistry> "));
             out.push_str(&current[span.open_brace..span.close_end]);
         } else {
             out.push_str(&current[..span.close_end]);
@@ -823,9 +828,11 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
             }
             if src[i..].starts_with("scopes") {
                 let after = i + "scopes".len();
-                let next_ok = bytes
-                    .get(after)
-                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'{'));
+                let next_ok = bytes.get(after).is_some_and(|b| {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b':' | b'=' | b'{')
+                        || (*b == b'/' && matches!(bytes.get(after + 1), Some(b'/' | b'*')))
+                });
                 if next_ok {
                     in_scopes = true;
                     equals_pos = None;
@@ -897,17 +904,66 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
 }
 
 /// Return true when the registry imports some module under the legacy `S`
-/// alias, signalling that `S.`-qualified rendering should be tried first before
-/// falling back to bare inherited schema class names via Pkl validation.
+/// alias (including across line breaks or comments), signalling that
+/// `S.`-qualified rendering should be tried first before falling back to bare
+/// inherited schema class names via Pkl validation.
 fn has_s_alias(current: &str) -> bool {
     let stripped = strip_pkl_comments(current);
-    stripped.lines().any(|line| {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens
-            .first()
-            .is_some_and(|t| *t == "import" || *t == "import*")
-            && tokens.windows(2).any(|w| w == ["as", "S"])
-    })
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let rest = &stripped[i..];
+        let kw_len = if at_word_start && rest.starts_with("import*") {
+            Some("import*".len())
+        } else if at_word_start && rest.starts_with("import") {
+            Some("import".len())
+        } else {
+            None
+        };
+        if let Some(len) = kw_len {
+            let mut j = i + len;
+            let ws_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > ws_start && j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                    } else if bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if stripped[j..].starts_with("as") {
+                    j += 2;
+                    let as_ws_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j > as_ws_start
+                        && stripped[j..].starts_with('S')
+                        && bytes
+                            .get(j + 1)
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
 }
 
 fn render_runner_env_scope_body(
@@ -1626,13 +1682,23 @@ mod tests {
         let loaded = load_registry(&real).unwrap();
         assert!(loaded.scopes["team"].encrypted.contains_key("demo-token"));
 
-        // URI imports containing `//` must still detect `as S`.
+        // URI and multiline imports must still detect `as S`.
         assert!(has_s_alias(
             "import \"package://example.com/SecretRegistry.pkl\" as S\n"
         ));
         assert!(has_s_alias(
             "import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"
         ));
+        assert!(has_s_alias("import \"SecretRegistry.pkl\" as\n  S\n"));
+        assert!(!has_s_alias("import \"SecretRegistry.pkl\" as Scope\n"));
+        assert!(
+            find_top_level_scopes_span(
+                "scopes/* note */ {\n  [\"team\"] = new EnvRegistry {}\n}\n",
+                Path::new("comment.pkl"),
+            )
+            .unwrap()
+            .is_some()
+        );
 
         // Numeric and keyword scope names must be quoted in Nix exports.
         assert_eq!(nix_attr_name("2026"), "\"2026\"");

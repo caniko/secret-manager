@@ -489,12 +489,29 @@
     lib.hasPrefix "/run/secret-manager/" dir
     && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" (lib.removePrefix "/run/secret-manager/" dir) != null;
 
+  # Default agenix generation paths: `symlink = false` must never write into
+  # `age.secretsDir` (`/run/agenix`) or `age.secretsMountPoint` (`/run/agenix.d`)
+  # because agenix swaps generations and deletes files written through the old
+  # generation symlink.
+  isAgenixGenerationPath = p:
+    builtins.any (base: p == base || lib.hasPrefix "${base}/" p) [
+      "/run/agenix"
+      "/run/agenix.d"
+    ];
+
   # Generic private runtime secret-file helper for Paradigm 2 owned flakes.
   #
   # Declares `age.secrets.${secretName}` with `path` and `symlink = false` so
   # agenix writes and atomically updates a private regular file directly at
   # `path` on every boot, switch, and rotation (both classic activation and
   # sysusers modes), without world-readable `0444` runner defaults.
+  #
+  # Place `path` outside `age.secretsDir` (default `/run/agenix`) and
+  # `age.secretsMountPoint` (default `/run/agenix.d`): with `symlink = false`,
+  # agenix installs into the old generation before switching generations and
+  # pruning it. Use `/run/secret-manager/<service>/<file>` with
+  # `manageDir = true`, or a caller-managed root-owned runtime directory such
+  # as `/run/<service>/<file>` with `manageDir = false`.
   #
   # Managing a dedicated parent directory via tmpfiles is opt-in
   # (`manageDir ? false`), always derives the parent from `path`, and is
@@ -590,6 +607,8 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
     assert lib.assertMsg (pathStr != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
+    assert lib.assertMsg (!(isAgenixGenerationPath pathStr))
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must not be under `/run/agenix` or `/run/agenix.d` (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
     assert lib.assertMsg (!manageDir || isOwnedRuntimeDir dirStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a plain subdirectory name under `/run/secret-manager/` matching `[A-Za-z0-9][A-Za-z0-9._-]*` (refusing `${dirStr}`)";
     assert lib.assertMsg (!manageDir || (nonEmptyStr owner && nonEmptyStr group && nonEmptyStr dirGroup))

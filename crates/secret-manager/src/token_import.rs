@@ -114,11 +114,17 @@ impl ImportTokenArgs {
             crate::meta::Metadata::load(&out)?;
 
             if self.rotate && out.exists() {
-                encryptor.encrypt_replace(&out, &payload)
+                encryptor
+                    .encrypt_replace(&out, &payload)
+                    .with_context(|| format!("encrypting {}", out.display()))?;
             } else {
-                encryptor.encrypt_new(&out, &payload)
+                encryptor.encrypt_new(&out, &payload).with_context(|| {
+                    format!(
+                        "encrypting {} (pass --rotate to replace an existing secret)",
+                        out.display()
+                    )
+                })?;
             }
-            .with_context(|| format!("encrypting {}", out.display()))?;
             drop(payload);
 
             crate::meta::stamp_rotation(&out, self.expires.as_deref()).with_context(|| {

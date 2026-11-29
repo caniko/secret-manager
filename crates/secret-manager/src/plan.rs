@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -206,7 +206,8 @@ fn run_rbw_plan_with<G>(
             return Ok(Some(crate::encryption::existing_ciphertext(&destination)?));
         } else {
             validate_module_destinations(root, modules)?;
-            crate::encryption::require_missing(&destination)?;
+            crate::encryption::require_missing(&destination)
+                .context("pass --rbw-rotate for explicit rotation")?;
         }
         Ok(None)
     };
