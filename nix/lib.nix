@@ -183,7 +183,10 @@
     isAttrs = builtins.isAttrs generator;
     rawScript =
       if isAttrs
-      then generator.script or (throw "${context}: generator attrset must set `script`")
+      then
+        if (generator.script or null) == null
+        then throw "${context}: generator attrset must set non-null `script`"
+        else generator.script
       else generator;
     script = resolveGeneratorScript {
       inherit context algorithm length;
@@ -526,11 +529,12 @@
   }: let
     pathStr = toString path;
     dirStr = builtins.dirOf pathStr;
+    nonEmptyStr = v: builtins.isString v && v != "";
     isRoot = x: x == "root" || x == "0";
     effectiveDirMode =
       if dirMode != null
       then dirMode
-      else if !(isRoot dirGroup)
+      else if nonEmptyStr dirGroup && !(isRoot dirGroup)
       then "0710"
       else "0700";
 
@@ -584,16 +588,18 @@
     "secret-manager.lib.mkRuntimeSecretFile (${name}): `source` (rekeyFile) is required";
     assert lib.assertMsg (isCanonicalAbsPath pathStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
-    assert lib.assertMsg (!(lib.hasPrefix "${builtins.storeDir}/" pathStr))
+    assert lib.assertMsg (pathStr != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
     assert lib.assertMsg (!manageDir || isOwnedRuntimeDir dirStr)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires a plain subdirectory name under `/run/secret-manager/` matching `[A-Za-z0-9][A-Za-z0-9._-]*` (refusing `${dirStr}`)";
+    assert lib.assertMsg (!manageDir || (nonEmptyStr owner && nonEmptyStr group && nonEmptyStr dirGroup))
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true requires non-empty string `owner`, `group`, and `dirGroup`";
     assert lib.assertMsg (validMode mode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): mode `${toString mode}` must be a 3- or 4-digit octal string";
     assert lib.assertMsg (validDirMode effectiveDirMode)
     "secret-manager.lib.mkRuntimeSecretFile (${name}): dirMode `${toString effectiveDirMode}` must be a 3- or 4-digit octal string with no special, group-write, or world-write bits";
     assert lib.assertMsg (!manageDir || (isRoot owner && isRoot group) || (!(isRoot dirGroup) && groupTraversable effectiveDirMode) || worldTraversable effectiveDirMode)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true with non-root owner/group (`${owner}:${group}`) requires traversal via a non-root `group`/`dirGroup` or an explicit traversable `dirMode`, because managed directories are owned by `root`"; {
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true with non-root owner/group (`${toString owner}:${toString group}`) requires traversal via a non-root `group`/`dirGroup` or an explicit traversable `dirMode`, because managed directories are owned by `root`"; {
       path = pathStr;
       dir = dirStr;
       inherit secretName tmpfilesName;
@@ -612,10 +618,13 @@
     validName =
       builtins.isString name
       && name != ""
+      && name != "."
+      && name != ".."
       && builtins.match "[A-Za-z0-9._-]+" name != null;
     pathStr = toString path;
     validPath =
       isCanonicalAbsPath pathStr
+      && pathStr != builtins.storeDir
       && !(lib.hasPrefix "${builtins.storeDir}/" pathStr);
     loadCredential = "${name}:${pathStr}";
     unitPath = "%d/${name}";

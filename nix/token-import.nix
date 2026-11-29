@@ -50,8 +50,10 @@
     else throw "secret-manager.lib.mkTokenImportApp: pass `secretManager` (or invoke through `secret-manager.lib.mkTokenImportApp`)";
 
   encryptorBin =
-    if builtins.isPath resolvedEncryptor || builtins.isString resolvedEncryptor
-    then toString resolvedEncryptor
+    if builtins.isString resolvedEncryptor
+    then resolvedEncryptor
+    else if builtins.isPath resolvedEncryptor
+    then "${resolvedEncryptor}"
     else if (resolvedEncryptor.meta.mainProgram or null) != null
     then lib.getExe resolvedEncryptor
     else "${resolvedEncryptor}";

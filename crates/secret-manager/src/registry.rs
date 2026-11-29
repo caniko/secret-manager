@@ -406,11 +406,52 @@ impl Drop for RegistryLock {
     }
 }
 
-/// Derive one deterministic sibling lock path directly from the canonical
-/// registry path, independent of Git discovery or environment variables.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Locate the on-disk `.git` directory for `canonical` by walking its
+/// ancestors, without consulting `GIT_DIR` or other environment variables so
+/// all writers targeting the same registry always share one lock file.
+fn find_on_disk_git_dir(canonical: &Path) -> Option<PathBuf> {
+    for ancestor in canonical.ancestors().skip(1) {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return fs::canonicalize(&dot_git).ok();
+        }
+        if meta.is_file() {
+            let text = fs::read_to_string(&dot_git).ok()?;
+            let gitdir = text.trim().strip_prefix("gitdir:")?.trim();
+            let resolved = if Path::new(gitdir).is_absolute() {
+                PathBuf::from(gitdir)
+            } else {
+                ancestor.join(gitdir)
+            };
+            return fs::canonicalize(&resolved).ok();
+        }
+    }
+    None
+}
+
+/// Derive one deterministic lock path directly from the canonical registry
+/// path, independent of `GIT_DIR` or process environment variables. Inside a
+/// Git repository or worktree, store the lock inside the on-disk `.git` dir so
+/// working trees stay clean; otherwise fall back to a sibling dotfile.
 fn registry_lock_path(registry_path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(registry_path)
         .with_context(|| format!("resolving registry path {}", registry_path.display()))?;
+    if let Some(git_dir) = find_on_disk_git_dir(&canonical) {
+        let digest = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
+        return Ok(git_dir.join(format!("secret-manager-registry.{digest:016x}.lock")));
+    }
     let parent = canonical
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -538,20 +579,30 @@ struct ScopesSpan {
     open_brace: usize,
     /// Byte offset immediately after the last closing `}` (including chained `{ ... }`).
     close_end: usize,
-    /// True when written as `scopes { ... }` without `=` (amendment syntax cannot
-    /// directly chain a trailing `{ ... }` unless normalized to `scopes = (scopes) {`).
+    /// True when written as `scopes { ... }` without `=` (normalized to
+    /// `scopes = (super.scopes) { ... }` when chaining a trailing `{ ... }`).
     is_amendment_block: bool,
+    /// True when written with bare `= new { ... }` (rewritten to `= new Mapping { ... }`
+    /// so official Pkl can infer the amended parent type across chained `{ ... }`).
+    needs_mapping_type: bool,
 }
 
 /// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
-/// so `pklr` never sees duplicate top-level `scopes` properties, or append a
-/// new `scopes = (scopes) { ... }` expression when the module inherits `scopes`.
+/// so both official Pkl and `pklr` accept the updated module without duplicate
+/// `scopes` definitions, or append `scopes { ... }` when inheriting `scopes`.
 fn splice_scopes_amendment(current: &str, scope_body: &str, path: &Path) -> Result<String> {
     if let Some(span) = find_top_level_scopes_span(current, path)? {
-        let mut out = String::with_capacity(current.len() + scope_body.len() + 80);
+        let mut out = String::with_capacity(current.len() + scope_body.len() + 96);
         if span.is_amendment_block {
             out.push_str(&current[..span.open_brace]);
-            out.push_str("= (scopes) ");
+            out.push_str("= (super.scopes) ");
+            out.push_str(&current[span.open_brace..span.close_end]);
+        } else if span.needs_mapping_type {
+            out.push_str(&current[..span.open_brace]);
+            if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str("Mapping ");
             out.push_str(&current[span.open_brace..span.close_end]);
         } else {
             out.push_str(&current[..span.close_end]);
@@ -570,20 +621,56 @@ fn splice_scopes_amendment(current: &str, scope_body: &str, path: &Path) -> Resu
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {\n");
+    out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes {\n");
     out.push_str(scope_body);
     out.push_str("}\n");
     Ok(out)
 }
 
-/// Strip Pkl `//` line comments and `/* ... */` block comments from an
-/// expression header, replacing each comment with a space to keep adjacent
-/// tokens separated.
+/// Strip Pkl `//` line comments and `/* ... */` block comments outside string
+/// literals, replacing each comment with a space to keep adjacent tokens
+/// separated while preserving URI string literals such as `"package://..."`.
 fn strip_pkl_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                out.push_str("\"\"\"");
+                i += 3;
+                while i < bytes.len() {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == b'"'
+                        && bytes[i + 1] == b'"'
+                        && bytes[i + 2] == b'"'
+                    {
+                        out.push_str("\"\"\"");
+                        i += 3;
+                        break;
+                    }
+                    let ch = src[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else {
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    let ch = src[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\\' && i < bytes.len() {
+                        let esc = src[i..].chars().next().unwrap();
+                        out.push(esc);
+                        i += esc.len_utf8();
+                    } else if ch == '"' {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -608,23 +695,34 @@ fn strip_pkl_comments(src: &str) -> String {
     out
 }
 
-/// Verify the RHS header between `=` and the opening `{` of a top-level
-/// `scopes` assignment is one of the supported direct object forms (`new`,
-/// `new Mapping`, `new Mapping<...>`, `(scopes)`) and not a conditional or
-/// arbitrary expression whose first `{` might belong to an inactive branch.
-fn is_supported_scopes_rhs_header(header: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopesRhsKind {
+    Unsupported,
+    BareNew,
+    TypedOrSuper,
+}
+
+/// Classify the RHS header between `=` and the opening `{` of a top-level
+/// `scopes` assignment (`new`, `new Mapping`, `new Mapping<...>`,
+/// `(super.scopes)`), rejecting conditionals or arbitrary expressions.
+fn classify_scopes_rhs_header(header: &str) -> ScopesRhsKind {
     let cleaned = strip_pkl_comments(header);
     let trimmed = cleaned.trim();
-    if trimmed == "(scopes)" || trimmed == "new" {
-        return true;
+    if trimmed == "new" {
+        return ScopesRhsKind::BareNew;
+    }
+    if trimmed == "(super.scopes)" || trimmed == "super.scopes" {
+        return ScopesRhsKind::TypedOrSuper;
     }
     if let Some(rest) = trimmed.strip_prefix("new")
         && rest.starts_with(char::is_whitespace)
     {
         let ty = rest.trim();
-        return ty == "Mapping" || (ty.starts_with("Mapping<") && ty.ends_with('>'));
+        if ty == "Mapping" || (ty.starts_with("Mapping<") && ty.ends_with('>')) {
+            return ScopesRhsKind::TypedOrSuper;
+        }
     }
-    false
+    ScopesRhsKind::Unsupported
 }
 
 /// Find the span of a top-level `scopes` property (including any chained
@@ -637,6 +735,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
     let mut line_start = true;
     let mut in_scopes = false;
     let mut equals_pos: Option<usize> = None;
+    let mut needs_mapping_type = false;
     let mut first_open_brace: Option<usize> = None;
     let mut scopes_body_started = false;
     let mut last_scopes_close: Option<usize> = None;
@@ -709,6 +808,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 open_brace,
                 close_end,
                 is_amendment_block: equals_pos.is_none(),
+                needs_mapping_type,
             }));
         }
 
@@ -747,11 +847,13 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
                 if in_scopes && first_open_brace.is_none() {
                     if let Some(eq) = equals_pos {
                         let header = &src[eq + 1..i];
-                        if !is_supported_scopes_rhs_header(header) {
-                            bail!(
+                        match classify_scopes_rhs_header(header) {
+                            ScopesRhsKind::BareNew => needs_mapping_type = true,
+                            ScopesRhsKind::TypedOrSuper => needs_mapping_type = false,
+                            ScopesRhsKind::Unsupported => bail!(
                                 "unsupported top-level `scopes` expression in {}; edit the registry manually",
                                 path.display()
-                            );
+                            ),
                         }
                     }
                     first_open_brace = Some(i);
@@ -788,6 +890,7 @@ fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpa
             open_brace,
             close_end,
             is_amendment_block: equals_pos.is_none(),
+            needs_mapping_type,
         }),
         _ => None,
     })
@@ -1134,10 +1237,16 @@ fn indent(out: &mut String, level: usize) {
 }
 
 fn nix_attr_name(name: &str) -> String {
-    if name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
+    const NIX_KEYWORDS: &[&str] = &[
+        "assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with",
+    ];
+    let mut chars = name.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !NIX_KEYWORDS.contains(&name);
+    if valid_ident {
         name.to_string()
     } else {
         format!("\"{}\"", nix_string(name))
@@ -1516,6 +1625,27 @@ mod tests {
         );
         let loaded = load_registry(&real).unwrap();
         assert!(loaded.scopes["team"].encrypted.contains_key("demo-token"));
+
+        // URI imports containing `//` must still detect `as S`.
+        assert!(has_s_alias(
+            "import \"package://example.com/SecretRegistry.pkl\" as S\n"
+        ));
+        assert!(has_s_alias(
+            "import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"
+        ));
+
+        // Numeric and keyword scope names must be quoted in Nix exports.
+        assert_eq!(nix_attr_name("2026"), "\"2026\"");
+        assert_eq!(nix_attr_name("let"), "\"let\"");
+        assert_eq!(nix_attr_name("team-1"), "team-1");
+
+        // Inside a Git repo, lock files live under `.git/` without dirtying the working tree.
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let tracked = repo.join("registry.pkl");
+        fs::write(&tracked, "").unwrap();
+        let lock = registry_lock_path(&tracked).unwrap();
+        assert!(lock.starts_with(repo.join(".git").canonicalize().unwrap()));
     }
 
     #[test]

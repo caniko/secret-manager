@@ -498,6 +498,33 @@ nix-manager-core.lib.mkManagerOutputs {
           source = "age/secrets/bad.age";
           manageDir = true;
         })).success;
+      nullGroupManagedDirBlocked =
+        !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
+          name = "bad-null-group";
+          path = "/run/secret-manager/app/token";
+          source = "age/secrets/bad.age";
+          owner = "app";
+          group = null;
+          manageDir = true;
+        })).success;
+      credStoreRootBlocked =
+        !(builtins.tryEval (secretLib.mkCredentialBinding {
+          name = "bad-store-root";
+          path = builtins.storeDir;
+        })).success;
+      credDotNameBlocked =
+        !(builtins.tryEval (secretLib.mkCredentialBinding {
+          name = "..";
+          path = "/run/agenix/detritus_tokens";
+        })).success;
+      nullScriptGenBlocked =
+        !(builtins.tryEval
+          (secretLib.mkRuntimeSecretFile {
+            name = "bad-null-script";
+            path = "/run/app/token";
+            source = "age/secrets/bad.age";
+            generator = {script = null;};
+          }).config.age.secrets.bad-null-script.generator.script).success;
     in
       assert evaluated.age.secrets.custom-string-gen.generator
       == {
@@ -566,6 +593,10 @@ nix-manager-core.lib.mkManagerOutputs {
       assert sharedRuntimeManagedDirBlocked;
       assert tmpfilesSpecialCharDirBlocked;
       assert tmpfilesGlobDirBlocked;
+      assert nullGroupManagedDirBlocked;
+      assert credStoreRootBlocked;
+      assert credDotNameBlocked;
+      assert nullScriptGenBlocked;
       assert cred.loadCredential == "tokens.toml:/run/agenix/detritus_tokens";
       assert cred.unitPath == "%d/tokens.toml";
       assert cred.runtimePath == "\${CREDENTIALS_DIRECTORY}/tokens.toml";

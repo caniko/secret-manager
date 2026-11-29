@@ -5,7 +5,8 @@
 //! stay in zeroized memory, and are piped directly into `agenix-stream-encryptor`
 //! without ever reaching Nix evaluation, argv, temporary plaintext files, or
 //! logs.
-use std::io::{self, Read};
+use std::fs;
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +14,7 @@ use clap::Args;
 use zeroize::Zeroizing;
 
 use crate::credential_process::{MAX_BYTES, disable_core_dumps};
-use crate::encryption::{StreamEncryptor, require_missing, with_store_write_lock};
+use crate::encryption::{StreamEncryptor, with_store_write_lock};
 use crate::protection::{self, CredentialProtection};
 use crate::rotate::{contained_rel, distribute, distribute_named, ensure_parent, stage_source};
 use crate::store::Store;
@@ -64,6 +65,10 @@ pub struct ImportTokenArgs {
 
 impl ImportTokenArgs {
     pub fn run(self) -> Result<()> {
+        ensure!(
+            !io::stdin().is_terminal(),
+            "refusing to read token from an interactive terminal; pipe the token on stdin"
+        );
         protection::with_protection(
             protection::enter_scope,
             CredentialProtection::acquire,
@@ -73,19 +78,26 @@ impl ImportTokenArgs {
 
     /// Read plaintext from `reader`, encrypt via [`StreamEncryptor`], stamp
     /// rotation metadata, and optionally stage and rekey.
-    pub fn import_from_reader(&self, reader: impl Read) -> Result<()> {
+    fn import_from_reader(&self, reader: impl Read) -> Result<()> {
         disable_core_dumps()?;
 
         let store = match &self.store {
             Some(root) => Store { root: root.clone() },
             None => Store::discover()?,
         };
-        let rel = contained_rel(&store.root, &self.out.to_string_lossy())?;
+        let out_str = self
+            .out
+            .to_str()
+            .context("--out path must be valid UTF-8")?;
+        let rel = contained_rel(&store.root, out_str)?;
         let out = store.root.join(&rel);
 
         if !self.rotate {
-            require_missing(&out)
-                .with_context(|| format!("{} (pass --rotate to replace it)", out.display()))?;
+            ensure!(
+                fs::symlink_metadata(&out).is_err(),
+                "{} already exists; pass --rotate to replace it",
+                out.display()
+            );
         }
 
         let encryptor = match &self.encryptor {
@@ -97,6 +109,10 @@ impl ImportTokenArgs {
 
         let out = with_store_write_lock(&store.root, || {
             let out = ensure_parent(&store.root, &rel)?;
+            // Validate any existing metadata sidecar before replacing ciphertext
+            // so a malformed sidecar leaves the previous encrypted source intact.
+            crate::meta::Metadata::load(&out)?;
+
             if self.rotate && out.exists() {
                 encryptor.encrypt_replace(&out, &payload)
             } else {
@@ -104,22 +120,48 @@ impl ImportTokenArgs {
             }
             .with_context(|| format!("encrypting {}", out.display()))?;
             drop(payload);
-            crate::meta::stamp_rotation(&out, self.expires.as_deref())?;
 
-            stage_source(&store.root, &rel, self.no_stage)?;
+            crate::meta::stamp_rotation(&out, self.expires.as_deref()).with_context(|| {
+                format!(
+                    "encrypted source {} was written, but updating metadata sidecar failed",
+                    out.display()
+                )
+            })?;
+
+            stage_source(&store.root, &rel, self.no_stage).with_context(|| {
+                format!(
+                    "encrypted source {} was written, but staging it failed",
+                    out.display()
+                )
+            })?;
             let sidecar = crate::meta::sidecar_path(&out);
             if let Ok(sidecar_rel) = sidecar.strip_prefix(&store.root)
                 && sidecar.exists()
             {
-                stage_source(&store.root, sidecar_rel, self.no_stage)?;
+                stage_source(&store.root, sidecar_rel, self.no_stage).with_context(|| {
+                    format!(
+                        "encrypted source {} was written, but staging metadata sidecar failed",
+                        out.display()
+                    )
+                })?;
             }
 
             if self.no_rekey {
                 eprintln!("skipped rekey — run `agenix rekey -a` before deploying.");
             } else if let Some(secret) = &self.secret {
-                distribute_named(&store.root, &rel, secret, self.no_stage)?;
+                distribute_named(&store.root, &rel, secret, self.no_stage).with_context(|| {
+                    format!(
+                        "encrypted source {} was written, but rekeying `{secret}` failed",
+                        out.display()
+                    )
+                })?;
             } else {
-                distribute(&store.root, &rel, self.no_stage)?;
+                distribute(&store.root, &rel, self.no_stage).with_context(|| {
+                    format!(
+                        "encrypted source {} was written, but rekeying failed",
+                        out.display()
+                    )
+                })?;
             }
             Ok(out)
         })?;
@@ -181,7 +223,6 @@ fn read_token(mut reader: impl Read, raw: bool) -> Result<Zeroizing<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -257,12 +298,30 @@ mod tests {
         assert_eq!(decrypt(&identity, &dest), b"app-minted-secret-token-xyz");
         assert!(crate::meta::sidecar_path(&dest).exists());
 
-        // Refuses overwrite without --rotate
+        // Refuses overwrite without --rotate (without leaking unrelated flags)
         let err = args(root.path(), &encryptor, "age/secrets/app/token.age")
             .import_from_reader(Cursor::new(b"other"))
             .unwrap_err();
-        assert!(!format!("{err:#}").contains("other"));
+        let err_text = format!("{err:#}");
+        assert!(!err_text.contains("other"));
+        assert!(!err_text.contains("--rbw-rotate"));
+        assert!(err_text.contains("--rotate"));
         assert_eq!(decrypt(&identity, &dest), b"app-minted-secret-token-xyz");
+
+        // Malformed sidecar fails before touching existing ciphertext on --rotate
+        let sidecar = crate::meta::sidecar_path(&dest);
+        let saved_sidecar = fs::read_to_string(&sidecar).unwrap();
+        let before_rotate = fs::read(&dest).unwrap();
+        fs::write(&sidecar, "schema = [not valid toml\n").unwrap();
+        let mut bad_meta_rotate = args(root.path(), &encryptor, "age/secrets/app/token.age");
+        bad_meta_rotate.rotate = true;
+        assert!(
+            bad_meta_rotate
+                .import_from_reader(Cursor::new(b"new-secret"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), before_rotate);
+        fs::write(&sidecar, saved_sidecar).unwrap();
 
         // Replaces atomically with --rotate and --raw preserves NUL bytes and trailing newline
         let mut rotate = args(root.path(), &encryptor, "age/secrets/app/token.age");
