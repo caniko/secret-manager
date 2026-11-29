@@ -471,14 +471,25 @@
 
   sharedSystemDirs = ["/" "/run" "/etc" "/var" "/tmp" "/var/lib"];
 
+  # Require an absolute, non-root, canonical path with no empty, `.`, or `..`
+  # segments so callers cannot bypass directory guards with paths like `/run/.`.
+  isCanonicalAbsPath = p:
+    lib.hasPrefix "/" p
+    && p != "/"
+    && !(lib.hasSuffix "/" p)
+    && !(lib.hasInfix "//" p)
+    && !(builtins.any (seg: seg == "." || seg == "..") (lib.splitString "/" p));
+
   # Generic private runtime secret-file helper for Paradigm 2 owned flakes.
   #
   # - When `source` (rekeyFile) is provided, declares `age.secrets.${secretName}`
   #   with `path` and `symlink = false` so agenix writes and atomically updates
   #   a private regular file directly at `path` on every activation/rotation.
   # - When `source` is omitted (`source == null`), copies an external runtime
-  #   file from `sourcePath` using an atomic `install` + `mv` systemd oneshot
-  #   service (`pkgs` required) so rotations always replace the destination.
+  #   file from `sourcePath` using an atomic `install` + `mv -fT` systemd
+  #   oneshot service (`RemainAfterExit = false`) paired with a `systemd.paths`
+  #   watcher (`PathChanged = sourcePath`) so rotations and consumer restarts
+  #   always replace the destination.
   # - Managing a dedicated parent directory via tmpfiles is opt-in
   #   (`manageDir ? false`) so existing shared directories like `/run` are never
   #   re-permissioned.
@@ -553,6 +564,14 @@
 
     copyUnit = "secret-manager-runtime-file-${name}";
     copyServiceConfig = lib.optionalAttrs (source == null) {
+      systemd.paths.${copyUnit} = {
+        description = "Watch ${effectiveSourcePath} for ${name} secret rotations";
+        wantedBy = ["multi-user.target"];
+        pathConfig = {
+          PathChanged = effectiveSourcePath;
+          Unit = "${copyUnit}.service";
+        };
+      };
       systemd.services =
         {
           ${copyUnit} = {
@@ -562,7 +581,7 @@
             before = map (s: "${s}.service") services;
             serviceConfig = {
               Type = "oneshot";
-              RemainAfterExit = true;
+              RemainAfterExit = false;
             };
             script = ''
               set -eu
@@ -574,10 +593,14 @@
                 echo "mkRuntimeSecretFile(${name}): refusing to replace symlink $dst" >&2
                 exit 1
               fi
+              if [ -d "$dst" ]; then
+                echo "mkRuntimeSecretFile(${name}): refusing to replace directory $dst" >&2
+                exit 1
+              fi
               tmp=$(${pkgs.coreutils}/bin/mktemp "$dir/.${name}.XXXXXX")
               trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
               ${pkgs.coreutils}/bin/install -m ${lib.escapeShellArg mode} -o ${lib.escapeShellArg owner} -g ${lib.escapeShellArg group} "$src" "$tmp"
-              ${pkgs.coreutils}/bin/mv -f -- "$tmp" "$dst"
+              ${pkgs.coreutils}/bin/mv -fT -- "$tmp" "$dst"
               trap - EXIT
             '';
           };
@@ -588,14 +611,14 @@
         });
     };
   in
-    assert lib.assertMsg (lib.hasPrefix "/" pathStr && pathStr != "/")
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be an absolute non-root path";
+    assert lib.assertMsg (isCanonicalAbsPath pathStr)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` must be a canonical absolute non-root path";
     assert lib.assertMsg (!(lib.hasPrefix "${builtins.storeDir}/" pathStr))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): path must be a runtime path, not in ${builtins.storeDir}";
-    assert lib.assertMsg (lib.hasPrefix "/" effectiveSourcePath && !(lib.hasPrefix "${builtins.storeDir}/" effectiveSourcePath))
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): sourcePath must be an absolute runtime path, not in ${builtins.storeDir}";
-    assert lib.assertMsg (lib.hasPrefix "/" dirStr)
-    "secret-manager.lib.mkRuntimeSecretFile (${name}): dir must be an absolute path";
+    assert lib.assertMsg (isCanonicalAbsPath effectiveSourcePath && !(lib.hasPrefix "${builtins.storeDir}/" effectiveSourcePath))
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): sourcePath `${effectiveSourcePath}` must be a canonical absolute runtime path, not in ${builtins.storeDir}";
+    assert lib.assertMsg (isCanonicalAbsPath dirStr)
+    "secret-manager.lib.mkRuntimeSecretFile (${name}): dir `${dirStr}` must be a canonical absolute non-root path";
     assert lib.assertMsg (!manageDir || !(builtins.elem dirStr sharedSystemDirs))
     "secret-manager.lib.mkRuntimeSecretFile (${name}): manageDir = true refuses shared system directory `${dirStr}`";
     assert lib.assertMsg (validMode mode)
@@ -629,8 +652,7 @@
       && builtins.match "[A-Za-z0-9._-]+" name != null;
     pathStr = toString path;
     validPath =
-      lib.hasPrefix "/" pathStr
-      && pathStr != "/"
+      isCanonicalAbsPath pathStr
       && !(lib.hasPrefix "${builtins.storeDir}/" pathStr);
     loadCredential = "${name}:${pathStr}";
     unitPath = "%d/${name}";

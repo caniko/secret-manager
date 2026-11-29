@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +255,7 @@ impl RunnerEnvAddArgs {
             bail!("runner file-env delivery requires at least one --instance");
         }
 
+        let _lock = acquire_registry_lock(&self.registry)?;
         let registry = load_registry(&self.registry)?;
         let scope = resolve_target_scope(&registry, self.scope.as_deref())?;
         ensure_id_absent(&registry, &self.id)?;
@@ -264,7 +268,14 @@ impl RunnerEnvAddArgs {
             &self.env,
             &instances,
         );
-        update_and_validate_pkl_registry(&self.registry, &entry_body)?;
+        update_and_validate_pkl_registry(
+            &self.registry,
+            &entry_body,
+            &scope,
+            &self.id,
+            &self.env,
+            &instances,
+        )?;
         eprintln!(
             "registered runner file env `{}` -> {} in scope `{}` for {}",
             self.env,
@@ -294,15 +305,15 @@ fn resolve_target_scope(registry: &SecretRegistry, explicit: Option<&str>) -> Re
     if registry.scopes.len() == 1 {
         return Ok(registry.scopes.keys().next().unwrap().clone());
     }
+    if registry.scopes.is_empty() {
+        return Ok("default".to_string());
+    }
     // Retain the legacy `can` default for registries that carry the deprecated
     // personal-PC root projections alongside `scopes["can"]`.
     if (registry.can_personal_pc_env.is_some() || registry.shared_personal_pc_env.is_some())
         && registry.scopes.contains_key("can")
     {
         return Ok("can".to_string());
-    }
-    if registry.scopes.contains_key("default") || registry.scopes.is_empty() {
-        return Ok("default".to_string());
     }
     let known = registry
         .scopes
@@ -389,10 +400,93 @@ fn ensure_id_absent(registry: &SecretRegistry, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn update_and_validate_pkl_registry(path: &Path, scope_body: &str) -> Result<()> {
+struct RegistryLock {
+    file: fs::File,
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` owns a live descriptor locked by this guard.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn registry_lock_path(registry_path: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(registry_path)
+        .with_context(|| format!("resolving registry path {}", registry_path.display()))?;
+    let parent = canonical
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let digest = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
+    if let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        && output.status.success()
+    {
+        let git_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if git_dir.is_dir() {
+            return Ok(git_dir.join(format!("secret-manager-registry-{digest:016x}.lock")));
+        }
+    }
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("registry");
+    Ok(parent.join(format!(
+        ".secret-manager-registry.{name}.{digest:016x}.lock"
+    )))
+}
+
+/// Acquire a blocking exclusive `flock` on a persistent per-registry lock file
+/// so concurrent `runner-env add` invocations serialize cleanly.
+fn acquire_registry_lock(registry_path: &Path) -> Result<RegistryLock> {
+    let lock_path = registry_lock_path(registry_path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| format!("opening registry lock {}", lock_path.display()))?;
+    loop {
+        // SAFETY: `file` owns a live descriptor for the duration of the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(RegistryLock { file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("locking registry {}", lock_path.display()));
+    }
+}
+
+fn update_and_validate_pkl_registry(
+    path: &Path,
+    scope_body: &str,
+    scope: &str,
+    id: &str,
+    env: &str,
+    instances: &[String],
+) -> Result<()> {
     let current =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let candidate = splice_scopes_amendment(&current, scope_body);
+    let candidate = splice_scopes_amendment(&current, scope_body, path)?;
 
     let parent = path
         .parent()
@@ -407,8 +501,23 @@ fn update_and_validate_pkl_registry(path: &Path, scope_body: &str) -> Result<()>
         .with_context(|| format!("writing candidate registry for {}", path.display()))?;
     temp.as_file().sync_all()?;
 
-    load_registry(temp.path())
+    let updated = load_registry(temp.path())
         .with_context(|| format!("validating updated registry for {}", path.display()))?;
+    let recorded = updated
+        .scopes
+        .get(scope)
+        .and_then(|s| s.encrypted.get(id))
+        .is_some_and(|entry| {
+            entry
+                .runner_file_env
+                .iter()
+                .any(|t| t.env == env && t.instances == instances)
+        });
+    ensure!(
+        recorded,
+        "updated registry {} evaluated without recording `{id}` in scope `{scope}`; refusing to modify file",
+        path.display()
+    );
 
     temp.persist(path)
         .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
@@ -428,8 +537,8 @@ struct ScopesSpan {
 /// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
 /// so `pklr` never sees duplicate top-level `scopes` properties, or append a
 /// new `scopes = (scopes) { ... }` expression when the module inherits `scopes`.
-fn splice_scopes_amendment(current: &str, scope_body: &str) -> String {
-    if let Some(span) = find_top_level_scopes_span(current) {
+fn splice_scopes_amendment(current: &str, scope_body: &str, path: &Path) -> Result<String> {
+    if let Some(span) = find_top_level_scopes_span(current, path)? {
         let mut out = String::with_capacity(current.len() + scope_body.len() + 80);
         if span.is_amendment_block {
             out.push_str(&current[..span.open_brace]);
@@ -445,7 +554,7 @@ fn splice_scopes_amendment(current: &str, scope_body: &str) -> String {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        return out;
+        return Ok(out);
     }
 
     let mut out = current.to_string();
@@ -455,18 +564,37 @@ fn splice_scopes_amendment(current: &str, scope_body: &str) -> String {
     out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {\n");
     out.push_str(scope_body);
     out.push_str("}\n");
-    out
+    Ok(out)
+}
+
+/// Verify the RHS header between `=` and the opening `{` of a top-level
+/// `scopes` assignment is one of the supported direct object forms (`new`,
+/// `new Mapping`, `new Mapping<...>`, `(scopes)`) and not a conditional or
+/// arbitrary expression whose first `{` might belong to an inactive branch.
+fn is_supported_scopes_rhs_header(header: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed == "(scopes)" || trimmed == "new" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("new")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let ty = rest.trim();
+        return ty == "Mapping" || (ty.starts_with("Mapping<") && ty.ends_with('>'));
+    }
+    false
 }
 
 /// Find the span of a top-level `scopes` property (including any chained
-/// `{ ... }` object amendments).
-fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
+/// `{ ... }` object amendments). Returns `Err` if a top-level `scopes`
+/// definition uses an unsupported expression form (such as `if (...) ...`).
+fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpan>> {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut depth: usize = 0;
     let mut line_start = true;
     let mut in_scopes = false;
-    let mut saw_equals = false;
+    let mut equals_pos: Option<usize> = None;
     let mut first_open_brace: Option<usize> = None;
     let mut scopes_body_started = false;
     let mut last_scopes_close: Option<usize> = None;
@@ -516,7 +644,9 @@ fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
             continue;
         }
 
-        if depth == 0 && last_scopes_close.is_some() {
+        if depth == 0
+            && let (Some(open_brace), Some(close_end)) = (first_open_brace, last_scopes_close)
+        {
             if bytes[i].is_ascii_whitespace() {
                 if bytes[i] == b'\n' {
                     line_start = true;
@@ -533,11 +663,11 @@ fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
                 line_start = false;
                 continue;
             }
-            return Some(ScopesSpan {
-                open_brace: first_open_brace?,
-                close_end: last_scopes_close?,
-                is_amendment_block: !saw_equals,
-            });
+            return Ok(Some(ScopesSpan {
+                open_brace,
+                close_end,
+                is_amendment_block: equals_pos.is_none(),
+            }));
         }
 
         if depth == 0 && line_start {
@@ -556,7 +686,7 @@ fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
                     .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'{'));
                 if next_ok {
                     in_scopes = true;
-                    saw_equals = false;
+                    equals_pos = None;
                     first_open_brace = None;
                     scopes_body_started = false;
                     i = after;
@@ -568,11 +698,20 @@ fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
         }
 
         match bytes[i] {
-            b'=' if in_scopes && !scopes_body_started => {
-                saw_equals = true;
+            b'=' if in_scopes && !scopes_body_started && equals_pos.is_none() => {
+                equals_pos = Some(i);
             }
             b'{' => {
                 if in_scopes && first_open_brace.is_none() {
+                    if let Some(eq) = equals_pos {
+                        let header = &src[eq + 1..i];
+                        if !is_supported_scopes_rhs_header(header) {
+                            bail!(
+                                "unsupported top-level `scopes` expression in {}; edit the registry manually",
+                                path.display()
+                            );
+                        }
+                    }
                     first_open_brace = Some(i);
                 }
                 depth += 1;
@@ -595,10 +734,20 @@ fn find_top_level_scopes_span(src: &str) -> Option<ScopesSpan> {
         i += 1;
     }
 
-    Some(ScopesSpan {
-        open_brace: first_open_brace?,
-        close_end: last_scopes_close?,
-        is_amendment_block: !saw_equals,
+    if in_scopes {
+        bail!(
+            "unsupported top-level `scopes` expression in {}; edit the registry manually",
+            path.display()
+        );
+    }
+
+    Ok(match (first_open_brace, last_scopes_close) {
+        (Some(open_brace), Some(close_end)) => Some(ScopesSpan {
+            open_brace,
+            close_end,
+            is_amendment_block: equals_pos.is_none(),
+        }),
+        _ => None,
     })
 }
 
@@ -1096,6 +1245,77 @@ mod tests {
             resolve_target_scope(&generic_multi, Some("beta")).unwrap(),
             "beta"
         );
+
+        let generic_with_default = SecretRegistry {
+            scopes: BTreeMap::from([
+                ("default".to_string(), EnvRegistry::default()),
+                ("team".to_string(), EnvRegistry::default()),
+            ]),
+            can_personal_pc_env: None,
+            shared_personal_pc_env: None,
+        };
+        assert!(resolve_target_scope(&generic_with_default, None).is_err());
+    }
+
+    #[test]
+    fn runner_env_add_rejects_conditional_scopes_and_serializes_concurrent_writers() {
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let schema_str = schema.display();
+        let dir = tempfile::tempdir().unwrap();
+
+        let conditional = dir.path().join("conditional.pkl");
+        let original = format!(
+            "amends \"{schema_str}\"\nimport \"{schema_str}\" as S\nscopes = if (false) new {{ [\"a\"] = new S.EnvRegistry {{}} }} else new {{ [\"b\"] = new S.EnvRegistry {{}} }}\n"
+        );
+        fs::write(&conditional, &original).unwrap();
+        assert!(
+            RunnerEnvAddArgs {
+                registry: conditional.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/modules/demo-token.age".to_string(),
+                instances: vec!["runnerA".to_string()],
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("b".to_string()),
+            }
+            .run()
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&conditional).unwrap(), original);
+
+        let shared = dir.path().join("concurrent.pkl");
+        fs::write(
+            &shared,
+            format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\nscopes = new {{ [\"team\"] = new S.EnvRegistry {{}} }}\n"),
+        )
+        .unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|idx| {
+                let path = shared.clone();
+                std::thread::spawn(move || {
+                    RunnerEnvAddArgs {
+                        registry: path,
+                        id: format!("tok-{idx}"),
+                        secret: format!("age/secrets/modules/tok-{idx}.age"),
+                        instances: vec!["runnerA".to_string()],
+                        env: format!("TOK_{idx}_FILE"),
+                        scope: Some("team".to_string()),
+                    }
+                    .run()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let loaded = load_registry(&shared).unwrap();
+        for idx in 0..8 {
+            assert!(
+                loaded.scopes["team"]
+                    .encrypted
+                    .contains_key(&format!("tok-{idx}")),
+                "missing concurrent entry tok-{idx}"
+            );
+        }
     }
 
     #[test]
