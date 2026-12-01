@@ -632,7 +632,39 @@ nix-manager-core.lib.mkManagerOutputs {
                 secretsDir = "/var/run/custom-agenix";
                 secretsMountPoint = "/var/run/custom-agenix.d";
               };
-            }).age.secrets.bad-custom-agenix-mount.path).success;
+            }).age.secrets.bad-custom-agenix-mount.path).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-tmp-agenix-mount";
+              path = "/run/secret-manager/nexus/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsMountPoint = "/run/secret-manager/nexus/token.tmp";
+            }).age.secrets.bad-tmp-agenix-mount.path).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-tmp-descendant-mount";
+              path = "/run/secret-manager/nexus/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsMountPoint = "/run/secret-manager/nexus/token.tmp/sub";
+            }).age.secrets.bad-tmp-descendant-mount.path).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-tmp-agenix-dir";
+              path = "/run/secret-manager/nexus/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsDir = "/run/secret-manager/nexus/token.tmp";
+            }).age.secrets.bad-tmp-agenix-dir.path).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-path-descendant-mount";
+              path = "/run/secret-manager/nexus/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsMountPoint = "/run/secret-manager/nexus/token/sub";
+            }).age.secrets.bad-path-descendant-mount.path).success;
       varRunAgenixAliasBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-var-run-agenix";
@@ -838,6 +870,43 @@ nix-manager-core.lib.mkManagerOutputs {
         && !(builtins.all (a: a.assertion) (collisionAssertions {
           helperPath = "/run/secret-manager/nexus/token.tmp";
           otherPath = "/run/secret-manager/nexus/token";
+          otherIsHelper = false;
+          otherSymlink = false;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/token.tmp/other";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/token.tmp/other";
+          otherIsHelper = false;
+          otherSymlink = false;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/token/other";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/run/secret-manager/nexus/token.tmp/sub";
+          otherPath = "/run/secret-manager/nexus/token";
+          otherIsHelper = false;
+          otherSymlink = false;
+        }))
+        && (builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/run/secret-manager/nexus/token.tmp/sub";
+          otherPath = "/run/secret-manager/nexus/token";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && (builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/other";
           otherIsHelper = false;
           otherSymlink = false;
         }));

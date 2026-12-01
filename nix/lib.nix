@@ -624,19 +624,27 @@
           inherit settings;
         });
     };
-    isUnderBase = base: p: let
-      b = normalizeRuntimeAbsPath base;
-      target = normalizeRuntimeAbsPath p;
-    in
-      b == null || target == null || b == "/" || target == b || lib.hasPrefix "${b}/" target;
+    pathsOverlap = na: nb:
+      na
+      == null
+      || nb == null
+      || na == "/"
+      || nb == "/"
+      || na == nb
+      || lib.hasPrefix "${na}/" nb
+      || lib.hasPrefix "${nb}/" na;
 
     module = {config, ...}: let
       rawSecretsDir = toString (config.age.secretsDir or "/run/agenix");
       rawSecretsMountPoint = toString (config.age.secretsMountPoint or "/run/agenix.d");
+      normSecretsDir = normalizeRuntimeAbsPath rawSecretsDir;
+      normSecretsMountPoint = normalizeRuntimeAbsPath rawSecretsMountPoint;
       safeFromAgenix =
-        !(isUnderBase rawSecretsDir pathStr)
-        && !(isUnderBase rawSecretsMountPoint pathStr);
-      guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and `path` must not be inside them (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
+        !(pathsOverlap normSecretsDir normPathStr)
+        && !(pathsOverlap normSecretsDir "${normPathStr}.tmp")
+        && !(pathsOverlap normSecretsMountPoint normPathStr)
+        && !(pathsOverlap normSecretsMountPoint "${normPathStr}.tmp");
+      guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` or its temporary path `${pathStr}.tmp` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and neither `path` nor `${pathStr}.tmp` may overlap them (agenix swaps generations, creates mount directories, and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
       installAsService = (config.systemd.sysusers.enable or false) || (config.services.userborn.enable or false);
       secretEnabled = (config.age.enable or true) && (config.age.secrets.${secretName}.enable or true);
       otherEnabledSecrets = lib.filterAttrs (
@@ -651,9 +659,9 @@
           in
             otherNorm
             == null
-            || otherNorm == normPathStr
-            || otherNorm == "${normPathStr}.tmp"
-            || (!otherSymlink && "${otherNorm}.tmp" == normPathStr)
+            || pathsOverlap otherNorm normPathStr
+            || pathsOverlap otherNorm "${normPathStr}.tmp"
+            || (!otherSymlink && pathsOverlap "${otherNorm}.tmp" normPathStr)
         )
         otherEnabledSecrets);
       noPathCollision = collidingSecrets == [];
