@@ -15,6 +15,7 @@ pub const LIB_BINDING: &str = "canixLib";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderLayout {
     /// Nix module argument exposing `mkSecret` (e.g. `"secretManagerLib"`).
+    /// Must be a Nix identifier other than a keyword or `secrets`.
     pub lib_binding: String,
     /// Directory template for per-user home modules; `{user}` is substituted.
     pub home_module_dir: String,
@@ -51,6 +52,26 @@ impl RenderLayout {
             forgejo_module_dir: "root/modules/server/forgejo_runner_secrets".to_string(),
             comment_owner: "canix".to_string(),
         }
+    }
+
+    fn validate_lib_binding(&self) -> anyhow::Result<()> {
+        let binding = self.lib_binding.as_str();
+        let mut bytes = binding.bytes();
+        if !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'-'))
+        {
+            anyhow::bail!("lib_binding {binding:?} must be a Nix identifier");
+        }
+        if matches!(
+            binding,
+            "assert" | "else" | "if" | "in" | "inherit" | "let" | "or" | "rec" | "then" | "with"
+        ) {
+            anyhow::bail!("lib_binding {binding:?} is a reserved Nix keyword");
+        }
+        if binding == "secrets" {
+            anyhow::bail!("lib_binding {binding:?} conflicts with the generated module argument");
+        }
+        Ok(())
     }
 
     fn module_dir_for(&self, target: &TargetSpec) -> PathBuf {
@@ -277,6 +298,7 @@ pub fn render_modules_with_layout(
     category: Option<crate::layout::Category>,
     layout: &RenderLayout,
 ) -> anyhow::Result<Vec<RenderedModule>> {
+    layout.validate_lib_binding()?;
     targets
         .iter()
         .map(|target| {
@@ -284,7 +306,7 @@ pub fn render_modules_with_layout(
             validate_relative_module_path(&module_dir)?;
             Ok(RenderedModule {
                 path: module_dir.join(target.module_file_name()),
-                body: render_body_with_layout(target, generator, category, layout),
+                body: render_body_with_binding(target, generator, category, &layout.lib_binding),
                 default_nix: module_dir.join("default.nix"),
                 secret_path: target.secret_path_for(host_dir, category)?,
                 stack: target.stack(),
@@ -304,7 +326,7 @@ pub fn render_body_in(
     generator: Option<&GeneratorSpec>,
     category: Option<crate::layout::Category>,
 ) -> String {
-    render_body_with_layout(target, generator, category, &RenderLayout::default())
+    render_body_with_binding(target, generator, category, LIB_BINDING)
 }
 
 /// [`render_body_in`] parameterized over the consumer's [`RenderLayout`].
@@ -313,6 +335,21 @@ pub fn render_body_with_layout(
     generator: Option<&GeneratorSpec>,
     category: Option<crate::layout::Category>,
     layout: &RenderLayout,
+) -> anyhow::Result<String> {
+    layout.validate_lib_binding()?;
+    Ok(render_body_with_binding(
+        target,
+        generator,
+        category,
+        &layout.lib_binding,
+    ))
+}
+
+fn render_body_with_binding(
+    target: &TargetSpec,
+    generator: Option<&GeneratorSpec>,
+    category: Option<crate::layout::Category>,
+    binding: &str,
 ) -> String {
     let age_name = match target {
         TargetSpec::Home(t) => &t.age_name,
@@ -338,7 +375,7 @@ pub fn render_body_with_layout(
         source,
         generator_lines,
         targets,
-        lib = layout.lib_binding,
+        lib = binding,
     )
 }
 
@@ -507,6 +544,45 @@ pub fn camel(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::env::DEFAULT_HOST_SECRET_DIR;
+
+    #[test]
+    fn custom_lib_binding_must_be_a_unique_nix_identifier() {
+        let target = TargetSpec::SharedHome(SharedHomeTarget {
+            slug: "token".into(),
+            age_name: "token".into(),
+            env_vars: Vec::new(),
+        });
+        for (binding, reason) in [
+            ("secrets", "generated module argument"),
+            ("let", "reserved Nix keyword"),
+            ("bad binding", "must be a Nix identifier"),
+            ("9lib", "must be a Nix identifier"),
+            ("", "must be a Nix identifier"),
+        ] {
+            let layout = RenderLayout {
+                lib_binding: binding.into(),
+                ..RenderLayout::generic()
+            };
+            let direct = render_body_with_layout(&target, None, None, &layout).unwrap_err();
+            let batch = render_modules_with_layout(
+                host_dir(),
+                std::slice::from_ref(&target),
+                None,
+                None,
+                &layout,
+            )
+            .unwrap_err();
+            assert!(direct.to_string().contains(reason), "{direct}");
+            assert_eq!(batch.to_string(), direct.to_string());
+        }
+        let layout = RenderLayout {
+            lib_binding: "_lib-binding2'".into(),
+            ..RenderLayout::generic()
+        };
+        let body = render_body_with_layout(&target, None, None, &layout).unwrap();
+        assert!(body.starts_with("{\n  _lib-binding2',\n  secrets,"));
+        assert!(body.contains("_lib-binding2'.mkSecret"));
+    }
 
     #[test]
     fn category_selects_canonical_paths_and_resolver_forms() {

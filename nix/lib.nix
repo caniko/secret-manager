@@ -641,12 +641,39 @@
       secretEnabled = (config.age.enable or true) && (config.age.secrets.${secretName}.enable or true);
       preflightName = "secret-manager-preflight-${secretName}";
       # Activation dependencies only order snippets; abort the script to stop installation.
-      preflight = ''
-        if [ -d "${pathStr}" ]; then
-          printf '%s\n' ${lib.escapeShellArg "secret-manager.lib.mkRuntimeSecretFile (${name}): refusing to install secret onto existing directory ${pathStr}"} >&2
-          exit 1
-        fi
-      '';
+      preflight =
+        lib.optionalString manageDir ''
+          # Agenix can run before tmpfiles and before the service group exists.
+          secret_manager_ensure_dir() (
+            if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+              printf 'secret-manager: refusing managed directory %s: symlink or not a directory\n' "$1" >&2
+              exit 1
+            fi
+            if [ -d "$1" ]; then
+              metadata=$(stat -c '%u %a' "$1") || exit 1
+              uid=''${metadata%% *}
+              mode=''${metadata#* }
+              if [ "$uid" != 0 ] || [ "$(( 0$mode & 07022 ))" -ne 0 ]; then
+                printf 'secret-manager: refusing managed directory %s: must be root-owned without group/world write or special bits\n' "$1" >&2
+                exit 1
+              fi
+            else
+              mkdir -m "$2" "$1" || exit 1
+            fi
+          )
+          secret_manager_ensure_dir "/run/secret-manager" 0711 || exit 1
+          secret_manager_ensure_dir "${dirStr}" 0700 || exit 1
+        ''
+        + ''
+          if [ -d "${pathStr}" ]; then
+            printf '%s\n' ${lib.escapeShellArg "secret-manager.lib.mkRuntimeSecretFile (${name}): refusing to install secret onto existing directory ${pathStr}"} >&2
+            exit 1
+          fi
+          if [ -d "${pathStr}.tmp" ] || [ -L "${pathStr}.tmp" ]; then
+            printf '%s\n' ${lib.escapeShellArg "secret-manager.lib.mkRuntimeSecretFile (${name}): refusing temporary secret path ${pathStr}.tmp: directory or symlink"} >&2
+            exit 1
+          fi
+        '';
     in {
       assertions = [
         {

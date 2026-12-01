@@ -77,7 +77,15 @@ pub struct ForgejoGpgKeyPairPlan {
 }
 
 pub fn run_plan(args: &CommonSourceArgs, plan: AddPlan, env: &dyn StoreEnv) -> Result<()> {
-    let repo_root = std::env::current_dir()?;
+    run_plan_in(&std::env::current_dir()?, args, plan, env)
+}
+
+fn run_plan_in(
+    repo_root: &Path,
+    args: &CommonSourceArgs,
+    plan: AddPlan,
+    env: &dyn StoreEnv,
+) -> Result<()> {
     let host_dir = env.host_secret_dir();
     let layout = env.render_layout();
     let modules = render_modules_with_layout(
@@ -92,40 +100,40 @@ pub fn run_plan(args: &CommonSourceArgs, plan: AddPlan, env: &dyn StoreEnv) -> R
     )?;
 
     if let SourceKind::Rbw { source, rotate } = &plan.source {
-        return run_rbw_plan(&repo_root, args, &plan, &modules, (source, *rotate), env);
+        return run_rbw_plan(repo_root, args, &plan, &modules, (source, *rotate), env);
     }
-    write_modules(&repo_root, &modules)?;
+    write_modules(repo_root, &modules)?;
     if !modules.is_empty() {
-        stage_modules_for_generate(&repo_root, &modules, args.no_stage)?;
+        stage_modules_for_generate(repo_root, &modules, args.no_stage)?;
     }
-    prepare_secret_sources(&repo_root, args, &plan, &modules)?;
+    prepare_secret_sources(repo_root, args, &plan, &modules)?;
 
     match &plan.source {
         SourceKind::Generate(generator) => {
-            generate_declared_secrets(&repo_root, &modules, &plan.source_only_paths, generator)?;
-            stamp_written_sources(&repo_root, &modules, &plan.source_only_paths, args, true)?;
+            generate_declared_secrets(repo_root, &modules, &plan.source_only_paths, generator)?;
+            stamp_written_sources(repo_root, &modules, &plan.source_only_paths, args, true)?;
             finish_generate(
-                &repo_root,
+                repo_root,
                 &modules,
                 &plan.source_only_paths,
                 args.no_rekey,
                 args.no_stage,
             )?;
-            print_generated_summary(&repo_root, &modules, &plan.source_only_paths);
+            print_generated_summary(repo_root, &modules, &plan.source_only_paths);
         }
         SourceKind::Plaintext | SourceKind::FromAge(_) | SourceKind::Rbw { .. } => {
             let wrote_value = !matches!(plan.source, SourceKind::FromAge(_));
             stamp_written_sources(
-                &repo_root,
+                repo_root,
                 &modules,
                 &plan.source_only_paths,
                 args,
                 wrote_value,
             )?;
-            let paths = touched_paths(&repo_root, &modules, &plan.source_only_paths, true);
+            let paths = touched_paths(repo_root, &modules, &plan.source_only_paths, true);
             let refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-            stage_and_rekey(&repo_root, &refs, args.no_stage, args.no_rekey)?;
-            print_written_summary(&repo_root, &modules, &plan.source_only_paths);
+            stage_and_rekey(repo_root, &refs, args.no_stage, args.no_rekey)?;
+            print_written_summary(repo_root, &modules, &plan.source_only_paths);
         }
     }
 
@@ -1247,6 +1255,64 @@ fn print_generated_summary(
 mod tests {
     use super::*;
     use crate::render::Stack;
+
+    #[test]
+    fn invalid_lib_binding_leaves_modules_and_index_untouched() {
+        struct CustomEnv(&'static str);
+        impl StoreEnv for CustomEnv {
+            fn render_layout(&self) -> RenderLayout {
+                RenderLayout {
+                    lib_binding: self.0.into(),
+                    shared_home_module_dir: "wiring".into(),
+                    ..RenderLayout::generic()
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        git(&["init", "-q"]);
+        fs::create_dir(root.join("wiring")).unwrap();
+        let default_nix = root.join("wiring/default.nix");
+        let original = "{\n  imports = [ ];\n}\n";
+        fs::write(&default_nix, original).unwrap();
+        git(&["add", "--", "wiring/default.nix"]);
+        let initial_index = git(&["ls-files", "--stage"]);
+        let plan = AddPlan {
+            slug: "token".into(),
+            source: SourceKind::Generate(GeneratorSpec::Passphrase { length: 32 }),
+            targets: vec![TargetSpec::SharedHome(crate::render::SharedHomeTarget {
+                slug: "token".into(),
+                age_name: "token".into(),
+                env_vars: Vec::new(),
+            })],
+            source_only_paths: Vec::new(),
+        };
+
+        for binding in ["secrets", "let", "bad binding"] {
+            let err = run_plan_in(
+                root,
+                &CommonSourceArgs::default(),
+                plan.clone(),
+                &CustomEnv(binding),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(&format!("lib_binding {binding:?}")), "{err}");
+            assert!(!root.join("wiring/token.nix").exists());
+            assert_eq!(fs::read_to_string(&default_nix).unwrap(), original);
+            assert_eq!(git(&["ls-files", "--stage"]), initial_index);
+        }
+    }
 
     #[test]
     fn stage_paths_treats_module_directory_as_literal() {

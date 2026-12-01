@@ -658,6 +658,7 @@ nix-manager-core.lib.mkManagerOutputs {
       runtimeDefaultEval = runtimeDefault.module {config = {};};
       evalRuntimePreflight = {
         sysusers,
+        runtime ? runtimeDefault,
         ageEnable ? true,
         secretEnable ? true,
       }:
@@ -665,7 +666,7 @@ nix-manager-core.lib.mkManagerOutputs {
           inherit pkgs;
           system = null;
           modules = [
-            runtimeDefault.module
+            runtime.module
             ({config, ...}: {
               options.age = {
                 enable = lib.mkOption {
@@ -683,7 +684,7 @@ nix-manager-core.lib.mkManagerOutputs {
                 };
               };
               config = {
-                age.secrets.nexus-token.enable = secretEnable;
+                age.secrets.${runtime.secretName}.enable = secretEnable;
                 systemd.sysusers.enable = sysusers;
                 system.activationScripts = lib.mkIf (ageEnable && secretEnable && !sysusers) {
                   agenixInstall = {
@@ -722,6 +723,23 @@ nix-manager-core.lib.mkManagerOutputs {
         }).systemd.services;
       preflightName = "secret-manager-preflight-nexus-token";
       directoryTest = ''[ -d "/run/nexus/token" ]'';
+      defaultPreflight = activationPreflight.${preflightName}.text;
+      managedActivation =
+        (evalRuntimePreflight {
+          sysusers = false;
+          runtime = runtimeManagedDir;
+        }).system.activationScripts;
+      managedService =
+        (evalRuntimePreflight {
+          sysusers = true;
+          runtime = runtimeManagedDir;
+        }).systemd.services.agenix-install-secrets.preStart;
+      managedPreflightName = "secret-manager-preflight-${runtimeManagedDir.secretName}";
+      managedPreflight = managedActivation.${managedPreflightName}.text;
+      hasTmpCheck = runtime:
+        lib.hasInfix ''[ -d "${runtime.path}.tmp" ] || [ -L "${runtime.path}.tmp" ]'';
+      sandboxPreflight = name: script:
+        pkgs.writeText name (builtins.replaceStrings ["/run/"] ["./run/"] script);
       runtimeManagedDirEval = runtimeManagedDir.module {config = {};};
       runtimeNonRootOwnerManagedDirEval = runtimeNonRootOwnerManagedDir.module {config = {};};
       runtimeRootOnlyManagedDirEval = runtimeRootOnlyManagedDir.module {config = {};};
@@ -762,9 +780,15 @@ nix-manager-core.lib.mkManagerOutputs {
       assert activationPreflight.${preflightName}.deps == ["specialfs"];
       assert builtins.elem preflightName activationPreflight.agenixInstall.deps;
       assert builtins.elem "specialfs" activationPreflight.agenixInstall.deps;
-      assert lib.hasInfix directoryTest activationPreflight.${preflightName}.text;
-      assert lib.hasPrefix activationPreflight.${preflightName}.text servicePreStart;
+      assert lib.hasInfix directoryTest defaultPreflight;
+      assert lib.hasPrefix defaultPreflight servicePreStart;
       assert lib.hasInfix "echo existing-pre-start" servicePreStart;
+      assert builtins.elem managedPreflightName managedActivation.agenixInstall.deps;
+      assert lib.hasPrefix managedPreflight managedService;
+      assert lib.hasInfix ''secret_manager_ensure_dir "/run/secret-manager" 0711'' managedPreflight;
+      assert lib.hasInfix ''secret_manager_ensure_dir "${runtimeManagedDir.dir}" 0700'' managedPreflight;
+      assert hasTmpCheck runtimeDefault defaultPreflight;
+      assert hasTmpCheck runtimeManagedDir managedPreflight;
       assert !(disabledSecretClassic ? ${preflightName});
       assert !(disabledSecretClassic ? agenixInstall);
       assert !(disabledSecretSysusers ? agenix-install-secrets);
@@ -836,6 +860,76 @@ nix-manager-core.lib.mkManagerOutputs {
       assert defaultTokenImportApp.type == "app";
       assert stubTokenImportApp.type == "app";
         pkgs.runCommand "secret-manager-paradigm2-helpers" {} ''
+           # Only emulate ownership; stat still reads each sandbox path's real mode.
+           stat() {
+             metadata=$(command stat "$@") || return 1
+             case "$metadata" in
+               "$(id -u) "*) printf '%s %s\n' "''${test_uid:-0}" "''${metadata#* }" ;;
+               *) printf '%s\n' "$metadata" ;;
+             esac
+           }
+           export -f stat
+           managed() {
+             ${lib.getExe pkgs.bash} --posix ${sandboxPreflight "managed-preflight" managedPreflight}
+           }
+           unmanaged() {
+             ${lib.getExe pkgs.bash} --posix ${sandboxPreflight "unmanaged-preflight" defaultPreflight}
+           }
+           refuses() {
+             if "$2" 2>preflight.err; then
+               echo "$2 preflight unexpectedly accepted $1" >&2
+               exit 1
+             fi
+             grep -qF "$1" preflight.err
+           }
+
+           mkdir run
+           ln -s missing run/secret-manager
+           refuses './run/secret-manager:' managed
+           rm run/secret-manager
+           managed
+           test "$(command stat -c %a run/secret-manager)" = 711
+           serviceDir=run/secret-manager/nexus
+           test "$(command stat -c %a "$serviceDir")" = 700
+           chmod 0710 "$serviceDir"
+           managed
+           test "$(command stat -c %a "$serviceDir")" = 710
+           for mode in 0770 0702; do
+             chmod "$mode" "$serviceDir"
+             refuses "$serviceDir: must be root-owned" managed
+           done
+           chmod 0710 "$serviceDir"
+           test_uid=1000 refuses './run/secret-manager: must be root-owned' managed
+           rmdir "$serviceDir"
+           touch "$serviceDir"
+           refuses "$serviceDir: symlink or not a directory" managed
+           rm "$serviceDir"
+           ln -s .. "$serviceDir"
+           refuses "$serviceDir: symlink or not a directory" managed
+           rm "$serviceDir"
+           managed
+
+           mkdir run/nexus
+           for kind in managed unmanaged; do
+             if [ "$kind" = managed ]; then
+               target="$serviceDir/token"
+             else
+               target=run/nexus/token
+             fi
+             "$kind"
+             mkdir "$target"
+             refuses "existing directory ./$target" "$kind"
+             rmdir "$target"
+             mkdir "$target.tmp"
+             refuses "temporary secret path ./$target.tmp" "$kind"
+             rmdir "$target.tmp"
+             ln -s missing "$target.tmp"
+             refuses "temporary secret path ./$target.tmp" "$kind"
+             rm "$target.tmp"
+             touch "$target.tmp"
+             "$kind"
+           done
+
           export DECRYPT_LOG="$PWD/decrypt.log"
           # mkDependentGenerator multi-dep checks (including `dep_2` var name)
           rm -f a.age b.age
