@@ -645,9 +645,9 @@
       normSecretsMountPoint = normalizeRuntimeAbsPath rawSecretsMountPoint;
       safeFromAgenix =
         !(pathsOverlap normSecretsDir normPathStr)
-        && !(pathsOverlap normSecretsDir "${normPathStr}.tmp")
+        && !(pathsOverlap normSecretsDir normTmpPathStr)
         && !(pathsOverlap normSecretsMountPoint normPathStr)
-        && !(pathsOverlap normSecretsMountPoint "${normPathStr}.tmp");
+        && !(pathsOverlap normSecretsMountPoint normTmpPathStr);
       guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` or its temporary path `${pathStr}.tmp` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and neither `path` nor `${pathStr}.tmp` may overlap them (agenix swaps generations, creates mount directories, and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
       installAsService = (config.systemd.sysusers.enable or false) || (config.services.userborn.enable or false);
       secretEnabled = (config.age.enable or true) && (config.age.secrets.${secretName}.enable or true);
@@ -658,14 +658,15 @@
       collidingSecrets = builtins.attrNames (lib.filterAttrs (
           otherName: other: let
             otherSymlink = other.symlink or true;
-            otherRawPath = other.path or "${rawSecretsDir}/${other.name or otherName}";
-            otherNorm = normalizeRuntimeAbsPath (toString otherRawPath);
+            otherRawPathStr = toString (other.path or "${rawSecretsDir}/${other.name or otherName}");
+            otherNorm = normalizeRuntimeAbsPath otherRawPathStr;
+            otherTmpNorm = normalizeRuntimeAbsPath "${otherRawPathStr}.tmp";
           in
             otherNorm
             == null
             || pathsOverlap otherNorm normPathStr
-            || pathsOverlap otherNorm "${normPathStr}.tmp"
-            || (!otherSymlink && pathsOverlap "${otherNorm}.tmp" normPathStr)
+            || pathsOverlap otherNorm normTmpPathStr
+            || (!otherSymlink && (pathsOverlap otherTmpNorm normPathStr || pathsOverlap otherTmpNorm normTmpPathStr))
         )
         otherEnabledSecrets);
       noPathCollision = collidingSecrets == [];
@@ -737,6 +738,7 @@
         };
     };
     normPathStr = normalizeRuntimeAbsPath pathStr;
+    normTmpPathStr = normalizeRuntimeAbsPath "${pathStr}.tmp";
     normDirStr =
       if normPathStr == null
       then null

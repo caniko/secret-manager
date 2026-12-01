@@ -917,6 +917,30 @@ nix-manager-core.lib.mkManagerOutputs {
           helperPath = "/run/lock/private/token";
           otherPath = "/var/lock/private/token.tmp";
         }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/var/lock.tmp";
+          otherPath = "/var/lock";
+          otherIsHelper = false;
+          otherSymlink = false;
+        }))
+        && (builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/run/lock.tmp";
+          otherPath = "/var/lock";
+          otherIsHelper = false;
+          otherSymlink = false;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/var/lock";
+          otherPath = "/var/lock.tmp";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && (builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/var/lock";
+          otherPath = "/run/lock.tmp";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
         && (builtins.all (a: a.assertion) (collisionAssertions {
           otherPath = "/run/secret-manager/nexus/other";
           otherIsHelper = false;
