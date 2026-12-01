@@ -1,10 +1,113 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-/// Nix binding the generated modules call `mkSecret` through. This is the
-/// data repo's convention (the store passes its bound secret lib under this
-/// argument name to imported modules); kept as the historical default so
-/// generated modules are byte-identical to the pre-extraction engine.
+/// Historical default Nix binding the generated modules call `mkSecret`
+/// through. Kept for backwards compatibility; prefer configuring
+/// [`RenderLayout::lib_binding`] via [`RenderLayout::generic`] or a custom
+/// [`RenderLayout`].
 pub const LIB_BINDING: &str = "canixLib";
+
+/// Repository layout and Nix binding configuration for generated secret modules.
+///
+/// Use [`RenderLayout::generic`] for consumer-agnostic repositories, or supply
+/// custom directory templates (`{user}` and `{host}` placeholders).
+/// [`RenderLayout::default`] preserves the historical default layout so
+/// existing embedders produce byte-identical output until they opt in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderLayout {
+    /// Nix module argument exposing `mkSecret` (e.g. `"secretManagerLib"`).
+    /// Must be a Nix identifier other than a keyword or `secrets`.
+    pub lib_binding: String,
+    /// Directory template for per-user home modules; `{user}` is substituted.
+    pub home_module_dir: String,
+    /// Directory for shared home modules.
+    pub shared_home_module_dir: String,
+    /// Directory template for per-host NixOS modules; `{host}` is substituted.
+    pub system_module_dir: String,
+    /// Directory for Forgejo runner secret modules.
+    pub forgejo_module_dir: String,
+    /// Owner prefix written in generated public-key comment headers.
+    pub comment_owner: String,
+}
+
+impl RenderLayout {
+    /// Generic, consumer-agnostic repository layout.
+    pub fn generic() -> Self {
+        Self {
+            lib_binding: "secretManagerLib".to_string(),
+            home_module_dir: "home/{user}/secrets".to_string(),
+            shared_home_module_dir: "home/shared/secrets".to_string(),
+            system_module_dir: "hosts/{host}/secrets".to_string(),
+            forgejo_module_dir: "modules/forgejo-runner-secrets".to_string(),
+            comment_owner: "secret-manager".to_string(),
+        }
+    }
+
+    /// Historical default layout retained for backwards-compatible embedders.
+    pub fn legacy() -> Self {
+        Self {
+            lib_binding: LIB_BINDING.to_string(),
+            home_module_dir: "home/user/{user}/repositories".to_string(),
+            shared_home_module_dir: "home/user/shared".to_string(),
+            system_module_dir: "root/hosts/{host}/server".to_string(),
+            forgejo_module_dir: "root/modules/server/forgejo_runner_secrets".to_string(),
+            comment_owner: "canix".to_string(),
+        }
+    }
+
+    fn validate_lib_binding(&self) -> anyhow::Result<()> {
+        let binding = self.lib_binding.as_str();
+        let mut bytes = binding.bytes();
+        if !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'-'))
+        {
+            anyhow::bail!("lib_binding {binding:?} must be a Nix identifier");
+        }
+        if matches!(
+            binding,
+            "assert" | "else" | "if" | "in" | "inherit" | "let" | "or" | "rec" | "then" | "with"
+        ) {
+            anyhow::bail!("lib_binding {binding:?} is a reserved Nix keyword");
+        }
+        if binding == "__curPos" {
+            anyhow::bail!("lib_binding {binding:?} is a Nix built-in special identifier");
+        }
+        if binding == "secrets" {
+            anyhow::bail!("lib_binding {binding:?} conflicts with the generated module argument");
+        }
+        Ok(())
+    }
+
+    fn module_dir_for(&self, target: &TargetSpec) -> PathBuf {
+        match target {
+            TargetSpec::Home(t) => PathBuf::from(self.home_module_dir.replace("{user}", &t.user)),
+            TargetSpec::SharedHome(_) => PathBuf::from(&self.shared_home_module_dir),
+            TargetSpec::System(t) => {
+                PathBuf::from(self.system_module_dir.replace("{host}", &t.host))
+            }
+            TargetSpec::Forgejo(_) => PathBuf::from(&self.forgejo_module_dir),
+        }
+    }
+}
+
+impl Default for RenderLayout {
+    fn default() -> Self {
+        Self::legacy()
+    }
+}
+
+pub(crate) fn validate_relative_module_path(path: &Path) -> anyhow::Result<()> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        anyhow::bail!(
+            "expected a non-empty checkout-relative module path without `..`, got {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stack {
@@ -141,40 +244,29 @@ impl TargetSpec {
     }
 
     pub fn module_path(&self) -> PathBuf {
-        match self {
-            TargetSpec::Home(t) => PathBuf::from(format!(
-                "home/user/{}/repositories/{}.nix",
-                t.user,
-                t.slug.replace('-', "_")
-            )),
-            TargetSpec::SharedHome(t) => {
-                PathBuf::from(format!("home/user/shared/{}.nix", t.slug.replace('-', "_")))
-            }
-            TargetSpec::System(t) => PathBuf::from(format!(
-                "root/hosts/{}/server/{}.nix",
-                t.host,
-                t.slug.replace('-', "_")
-            )),
-            TargetSpec::Forgejo(t) => PathBuf::from(format!(
-                "root/modules/server/forgejo_runner_secrets/{}.nix",
-                t.slug.replace('-', "_")
-            )),
-        }
+        self.module_path_in(&RenderLayout::default())
+    }
+
+    pub fn module_path_in(&self, layout: &RenderLayout) -> PathBuf {
+        layout.module_dir_for(self).join(self.module_file_name())
+    }
+
+    fn module_file_name(&self) -> String {
+        let slug = match self {
+            TargetSpec::Home(t) => &t.slug,
+            TargetSpec::SharedHome(t) => &t.slug,
+            TargetSpec::System(t) => &t.slug,
+            TargetSpec::Forgejo(t) => &t.slug,
+        };
+        format!("{}.nix", slug.replace('-', "_"))
     }
 
     pub fn default_nix(&self) -> PathBuf {
-        match self {
-            TargetSpec::Home(t) => {
-                PathBuf::from(format!("home/user/{}/repositories/default.nix", t.user))
-            }
-            TargetSpec::SharedHome(_) => PathBuf::from("home/user/shared/default.nix"),
-            TargetSpec::System(t) => {
-                PathBuf::from(format!("root/hosts/{}/server/default.nix", t.host))
-            }
-            TargetSpec::Forgejo(_) => {
-                PathBuf::from("root/modules/server/forgejo_runner_secrets/default.nix")
-            }
-        }
+        self.default_nix_in(&RenderLayout::default())
+    }
+
+    pub fn default_nix_in(&self, layout: &RenderLayout) -> PathBuf {
+        layout.module_dir_for(self).join("default.nix")
     }
 
     pub fn stack(&self) -> Stack {
@@ -193,13 +285,32 @@ pub fn render_modules(
     generator: Option<&GeneratorSpec>,
     category: Option<crate::layout::Category>,
 ) -> anyhow::Result<Vec<RenderedModule>> {
+    render_modules_with_layout(
+        host_dir,
+        targets,
+        generator,
+        category,
+        &RenderLayout::default(),
+    )
+}
+
+pub fn render_modules_with_layout(
+    host_dir: &Path,
+    targets: &[TargetSpec],
+    generator: Option<&GeneratorSpec>,
+    category: Option<crate::layout::Category>,
+    layout: &RenderLayout,
+) -> anyhow::Result<Vec<RenderedModule>> {
+    layout.validate_lib_binding()?;
     targets
         .iter()
         .map(|target| {
+            let module_dir = layout.module_dir_for(target);
+            validate_relative_module_path(&module_dir)?;
             Ok(RenderedModule {
-                path: target.module_path(),
-                body: render_body_in(target, generator, category),
-                default_nix: target.default_nix(),
+                path: module_dir.join(target.module_file_name()),
+                body: render_body_with_binding(target, generator, category, &layout.lib_binding),
+                default_nix: module_dir.join("default.nix"),
                 secret_path: target.secret_path_for(host_dir, category)?,
                 stack: target.stack(),
             })
@@ -217,6 +328,31 @@ pub fn render_body_in(
     target: &TargetSpec,
     generator: Option<&GeneratorSpec>,
     category: Option<crate::layout::Category>,
+) -> String {
+    render_body_with_binding(target, generator, category, LIB_BINDING)
+}
+
+/// [`render_body_in`] parameterized over the consumer's [`RenderLayout`].
+pub fn render_body_with_layout(
+    target: &TargetSpec,
+    generator: Option<&GeneratorSpec>,
+    category: Option<crate::layout::Category>,
+    layout: &RenderLayout,
+) -> anyhow::Result<String> {
+    layout.validate_lib_binding()?;
+    Ok(render_body_with_binding(
+        target,
+        generator,
+        category,
+        &layout.lib_binding,
+    ))
+}
+
+fn render_body_with_binding(
+    target: &TargetSpec,
+    generator: Option<&GeneratorSpec>,
+    category: Option<crate::layout::Category>,
+    binding: &str,
 ) -> String {
     let age_name = match target {
         TargetSpec::Home(t) => &t.age_name,
@@ -242,7 +378,7 @@ pub fn render_body_in(
         source,
         generator_lines,
         targets,
-        lib = LIB_BINDING,
+        lib = binding,
     )
 }
 
@@ -411,6 +547,46 @@ pub fn camel(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::env::DEFAULT_HOST_SECRET_DIR;
+
+    #[test]
+    fn custom_lib_binding_must_be_a_unique_nix_identifier() {
+        let target = TargetSpec::SharedHome(SharedHomeTarget {
+            slug: "token".into(),
+            age_name: "token".into(),
+            env_vars: Vec::new(),
+        });
+        for (binding, reason) in [
+            ("secrets", "generated module argument"),
+            ("__curPos", "built-in special identifier"),
+            ("let", "reserved Nix keyword"),
+            ("bad binding", "must be a Nix identifier"),
+            ("9lib", "must be a Nix identifier"),
+            ("", "must be a Nix identifier"),
+        ] {
+            let layout = RenderLayout {
+                lib_binding: binding.into(),
+                ..RenderLayout::generic()
+            };
+            let direct = render_body_with_layout(&target, None, None, &layout).unwrap_err();
+            let batch = render_modules_with_layout(
+                host_dir(),
+                std::slice::from_ref(&target),
+                None,
+                None,
+                &layout,
+            )
+            .unwrap_err();
+            assert!(direct.to_string().contains(reason), "{direct}");
+            assert_eq!(batch.to_string(), direct.to_string());
+        }
+        let layout = RenderLayout {
+            lib_binding: "_lib-binding2'".into(),
+            ..RenderLayout::generic()
+        };
+        let body = render_body_with_layout(&target, None, None, &layout).unwrap();
+        assert!(body.starts_with("{\n  _lib-binding2',\n  secrets,"));
+        assert!(body.contains("_lib-binding2'.mkSecret"));
+    }
 
     #[test]
     fn category_selects_canonical_paths_and_resolver_forms() {
@@ -698,6 +874,64 @@ mod tests {
         assert_eq!(
             system.secret_path(Path::new("age/secrets/root/hosts")),
             PathBuf::from("age/secrets/root/hosts/atlas/colibri_atlas_api_key.age")
+        );
+    }
+
+    #[test]
+    fn custom_and_generic_render_layouts_parameterize_paths_and_binding() {
+        let home = TargetSpec::Home(HomeTarget {
+            user: "alice".to_string(),
+            slug: "api-token".to_string(),
+            age_name: "alice-api-token".to_string(),
+            env_vars: vec!["API_TOKEN".to_string()],
+            file_path: None,
+        });
+        let system = TargetSpec::System(SystemTarget {
+            host: "box1".to_string(),
+            slug: "db-pass".to_string(),
+            age_name: "box1-db-pass".to_string(),
+            env_vars: Vec::new(),
+            services: Vec::new(),
+            file_path: Some("/run/db/pass".to_string()),
+        });
+        let forgejo = TargetSpec::Forgejo(ForgejoTarget {
+            slug: "ci-key".to_string(),
+            age_name: "ciKey".to_string(),
+            credential_name: None,
+            instances: Vec::new(),
+        });
+
+        let generic = RenderLayout::generic();
+        let modules =
+            render_modules_with_layout(host_dir(), &[home, system, forgejo], None, None, &generic)
+                .unwrap();
+
+        assert_eq!(
+            modules[0].path,
+            PathBuf::from("home/alice/secrets/api_token.nix")
+        );
+        assert_eq!(
+            modules[0].default_nix,
+            PathBuf::from("home/alice/secrets/default.nix")
+        );
+        assert!(modules[0].body.contains("secretManagerLib.mkSecret"));
+        assert!(!modules[0].body.contains("canixLib"));
+
+        assert_eq!(
+            modules[1].path,
+            PathBuf::from("hosts/box1/secrets/db_pass.nix")
+        );
+        assert_eq!(
+            modules[1].default_nix,
+            PathBuf::from("hosts/box1/secrets/default.nix")
+        );
+        assert_eq!(
+            modules[2].path,
+            PathBuf::from("modules/forgejo-runner-secrets/ci_key.nix")
+        );
+        assert_eq!(
+            modules[2].default_nix,
+            PathBuf::from("modules/forgejo-runner-secrets/default.nix")
         );
     }
 }

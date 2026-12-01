@@ -701,15 +701,40 @@ pub(crate) fn stage_source(repo_root: &Path, rel: &Path, no_stage: bool) -> Resu
     let rel = rel
         .to_str()
         .ok_or_else(|| anyhow!("non-utf8 secret path"))?;
-    run_child(repo_root, "git", ["add", rel])
+    run_child(repo_root, "git", ["--literal-pathspecs", "add", "--", rel])
 }
 
 /// Fail when git ignores any of `rels`: staging would then add the others and
 /// leave the index out of step with a rollback.
 fn refuse_ignored(repo_root: &Path, rels: &[&Path]) -> Result<()> {
+    // Check exact index membership with literal pathspecs first, then check
+    // untracked paths with `check-ignore --no-index` (prefixed with `./` so
+    // leading Git pathspec magic like `:(top)...` stays literal). This prevents
+    // a tracked file (e.g. `star-good.age`) from masking an ignored literal
+    // path containing glob characters (e.g. `star*.age`).
+    let mut untracked = Vec::new();
+    for rel in rels {
+        let listed = store_command("git")
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .arg(rel)
+            .current_dir(repo_root)
+            .output()
+            .context("running git ls-files")?;
+        ensure!(
+            listed.status.success(),
+            "git ls-files failed ({})",
+            listed.status
+        );
+        if listed.stdout.is_empty() {
+            untracked.push(Path::new(".").join(rel));
+        }
+    }
+    if untracked.is_empty() {
+        return Ok(());
+    }
     let status = store_command("git")
-        .args(["check-ignore", "--"])
-        .args(rels)
+        .args(["check-ignore", "--no-index", "--"])
+        .args(&untracked)
         .current_dir(repo_root)
         .stdout(std::process::Stdio::null())
         .status()
@@ -729,6 +754,7 @@ fn refuse_ignored(repo_root: &Path, rels: &[&Path]) -> Result<()> {
 fn refuse_unusual_index(repo_root: &Path, rels: &[&Path]) -> Result<()> {
     let listed = |args: &[&str]| -> Result<String> {
         let out = store_command("git")
+            .arg("--literal-pathspecs")
             .args(args)
             .arg("--")
             .args(rels)
@@ -782,7 +808,7 @@ fn index_snapshot(repo_root: &Path, rels: &[&Path]) -> Result<IndexSnapshot> {
     };
     for rel in rels {
         let listed = store_command("git")
-            .args(["ls-files", "-s", "-z", "--"])
+            .args(["--literal-pathspecs", "ls-files", "-s", "-z", "--"])
             .arg(rel)
             .current_dir(repo_root)
             .output()
@@ -821,7 +847,14 @@ fn restore_index(repo_root: &Path, snapshot: &IndexSnapshot) -> Result<()> {
     }
     if !snapshot.absent.is_empty() {
         let status = store_command("git")
-            .args(["rm", "--cached", "-q", "--ignore-unmatch", "--"])
+            .args([
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--",
+            ])
             .args(&snapshot.absent)
             .current_dir(repo_root)
             .status()
@@ -840,7 +873,11 @@ fn stage_sources(repo_root: &Path, rels: &[&Path], no_stage: bool) -> Result<()>
         .iter()
         .map(|rel| rel.to_str().ok_or_else(|| anyhow!("non-utf8 secret path")))
         .collect::<Result<Vec<_>>>()?;
-    run_child(repo_root, "git", std::iter::once("add").chain(rels))
+    run_child(
+        repo_root,
+        "git",
+        ["--literal-pathspecs", "add", "--"].into_iter().chain(rels),
+    )
 }
 
 /// Content snapshot of status-listed files, keyed by repo-relative path.
@@ -938,7 +975,11 @@ pub(crate) fn distribute(repo_root: &Path, rel: &Path, no_stage: bool) -> Result
     fresh.sort();
     if !fresh.is_empty() {
         let refs: Vec<&str> = fresh.iter().filter_map(|p| p.to_str()).collect();
-        run_child(repo_root, "git", std::iter::once("add").chain(refs))?;
+        run_child(
+            repo_root,
+            "git",
+            ["--literal-pathspecs", "add", "--"].into_iter().chain(refs),
+        )?;
     }
     Ok(())
 }
@@ -986,7 +1027,13 @@ pub(crate) fn distribute_named(
     );
     fresh.sort();
     if !no_stage && !fresh.is_empty() {
-        run_child(repo_root, "git", std::iter::once("add").chain(fresh))?;
+        run_child(
+            repo_root,
+            "git",
+            ["--literal-pathspecs", "add", "--"]
+                .into_iter()
+                .chain(fresh),
+        )?;
     }
     Ok(())
 }

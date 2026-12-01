@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -7,7 +10,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::io::{validate_ident, validate_slug};
-use crate::pkl;
+use crate::pkl::{self, validate_with_official_pkl_with_bin};
 use crate::render::nix_string;
 
 #[derive(Subcommand, Debug)]
@@ -67,6 +70,10 @@ pub struct RunnerEnvAddArgs {
     /// Job-visible environment variable that points to the mounted secret file.
     #[arg(long)]
     pub env: String,
+
+    /// Registry scope to append the entry to (defaults to the sole scope or `"default"`).
+    #[arg(long)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -80,9 +87,11 @@ pub enum ExportFormat {
 pub struct SecretRegistry {
     #[serde(default)]
     pub scopes: BTreeMap<String, EnvRegistry>,
-    #[serde(default)]
+    /// Deprecated legacy consumer projection; prefer `scopes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_personal_pc_env: Option<EnvRegistry>,
-    #[serde(default)]
+    /// Deprecated legacy consumer projection; prefer `scopes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_personal_pc_env: Option<EnvRegistry>,
 }
 
@@ -202,6 +211,7 @@ impl RunnerEnvCmd {
 impl CheckArgs {
     pub fn run(self) -> Result<()> {
         let registry = load_registry(&self.input)?;
+        warn_deprecated_root_scopes(&registry);
         let summary = summarize(&registry);
         println!("registry: {}", self.input.display());
         println!("scopes: {}", summary.scopes);
@@ -219,6 +229,7 @@ impl CheckArgs {
 impl ExportArgs {
     pub fn run(self) -> Result<()> {
         let registry = load_registry(&self.input)?;
+        warn_deprecated_root_scopes(&registry);
         let body = match self.format {
             ExportFormat::Json => serde_json::to_string_pretty(&registry)? + "\n",
             ExportFormat::Nix => render_registry_nix(&registry, &self.input),
@@ -235,6 +246,10 @@ impl ExportArgs {
 
 impl RunnerEnvAddArgs {
     pub fn run(self) -> Result<()> {
+        self.run_with_validator(validate_with_official_pkl)
+    }
+
+    fn run_with_validator(self, validate: impl Fn(&Path, &str) -> Result<()>) -> Result<()> {
         validate_slug(&self.id)?;
         validate_runner_env(&self.env)?;
         validate_secret_path(&self.secret)?;
@@ -243,18 +258,70 @@ impl RunnerEnvAddArgs {
             bail!("runner file-env delivery requires at least one --instance");
         }
 
-        let registry = load_registry(&self.registry)?;
-        ensure_id_absent(&registry, &self.id)?;
-        let block = render_runner_env_append(&self.id, &self.secret, &self.env, &instances);
-        append_pkl_block(&self.registry, &block)?;
+        let target_path = fs::canonicalize(&self.registry)
+            .with_context(|| format!("resolving registry path {}", self.registry.display()))?;
+        let _lock = acquire_registry_lock(&target_path)?;
+        let existing = fs::symlink_metadata(&target_path)
+            .with_context(|| format!("inspecting {}", target_path.display()))?;
+        if !existing.is_file() {
+            bail!("{} is not a regular registry file", target_path.display());
+        }
+        let current = fs::read_to_string(&target_path)
+            .with_context(|| format!("reading {}", target_path.display()))?;
+        let scope = update_and_validate_pkl_registry(
+            &target_path,
+            &current,
+            existing.permissions(),
+            &self,
+            &instances,
+            validate,
+        )?;
         eprintln!(
-            "registered runner file env `{}` -> {} for {}",
+            "registered runner file env `{}` -> {} in scope `{}` for {}",
             self.env,
             self.secret,
+            scope,
             instances.join(", ")
         );
         Ok(())
     }
+}
+
+fn warn_deprecated_root_scopes(registry: &SecretRegistry) {
+    if registry.can_personal_pc_env.is_some() || registry.shared_personal_pc_env.is_some() {
+        eprintln!(
+            "warning: `canPersonalPcEnv` and `sharedPersonalPcEnv` are deprecated in SecretRegistry.pkl; author entries under `scopes` instead"
+        );
+    }
+}
+
+fn resolve_target_scope(registry: &SecretRegistry, explicit: Option<&str>) -> Result<String> {
+    if let Some(scope) = explicit {
+        if scope.is_empty() {
+            bail!("--scope must not be empty");
+        }
+        return Ok(scope.to_string());
+    }
+    if registry.scopes.len() == 1 {
+        return Ok(registry.scopes.keys().next().unwrap().clone());
+    }
+    if registry.scopes.is_empty() {
+        return Ok("default".to_string());
+    }
+    // Retain the legacy `can` default for registries that carry the deprecated
+    // personal-PC root projections alongside `scopes["can"]`.
+    if (registry.can_personal_pc_env.is_some() || registry.shared_personal_pc_env.is_some())
+        && registry.scopes.contains_key("can")
+    {
+        return Ok("can".to_string());
+    }
+    let known = registry
+        .scopes
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!("registry has multiple scopes ({known}); pass --scope <SCOPE>")
 }
 
 pub fn load_registry(path: &Path) -> Result<SecretRegistry> {
@@ -333,33 +400,1073 @@ fn ensure_id_absent(registry: &SecretRegistry, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn append_pkl_block(path: &Path, block: &str) -> Result<()> {
-    let mut current =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    if !current.ends_with('\n') {
-        current.push('\n');
-    }
-    current.push_str(block);
-    fs::write(path, current).with_context(|| format!("writing {}", path.display()))
+struct RegistryLock {
+    file: fs::File,
 }
 
-fn render_runner_env_append(id: &str, secret: &str, env: &str, instances: &[String]) -> String {
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` owns a live descriptor locked by this guard.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Locate the on-disk `.git` directory for `canonical` by walking its
+/// ancestors, without consulting `GIT_DIR` or other environment variables so
+/// all writers targeting the same registry always share one lock file.
+fn find_on_disk_git_dir(canonical: &Path) -> Option<PathBuf> {
+    for ancestor in canonical.ancestors().skip(1) {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return fs::canonicalize(&dot_git).ok();
+        }
+        if meta.is_file() {
+            let text = fs::read_to_string(&dot_git).ok()?;
+            let gitdir = text.trim().strip_prefix("gitdir:")?.trim();
+            let resolved = if Path::new(gitdir).is_absolute() {
+                PathBuf::from(gitdir)
+            } else {
+                ancestor.join(gitdir)
+            };
+            return fs::canonicalize(&resolved).ok();
+        }
+    }
+    None
+}
+
+/// Derive one deterministic lock path directly from the canonical registry
+/// path, independent of `GIT_DIR` or process environment variables. Inside a
+/// Git repository or worktree, store the lock inside the on-disk `.git` dir so
+/// working trees stay clean; otherwise fall back to a sibling dotfile.
+fn registry_lock_path(registry_path: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(registry_path)
+        .with_context(|| format!("resolving registry path {}", registry_path.display()))?;
+    if let Some(git_dir) = find_on_disk_git_dir(&canonical) {
+        let digest = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
+        return Ok(git_dir.join(format!("secret-manager-registry.{digest:016x}.lock")));
+    }
+    let parent = canonical
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("registry");
+    Ok(parent.join(format!(".secret-manager-registry.{name}.lock")))
+}
+
+/// Acquire a blocking exclusive `flock` on a persistent per-registry lock file
+/// so concurrent `runner-env add` invocations serialize cleanly.
+fn acquire_registry_lock(registry_path: &Path) -> Result<RegistryLock> {
+    let lock_path = registry_lock_path(registry_path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| format!("opening registry lock {}", lock_path.display()))?;
+    loop {
+        // SAFETY: `file` owns a live descriptor for the duration of the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(RegistryLock { file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("locking registry {}", lock_path.display()));
+    }
+}
+
+fn validate_with_official_pkl(path: &Path, candidate: &str) -> Result<()> {
+    validate_with_official_pkl_with_bin(path, candidate, Path::new("pkl"))
+}
+
+fn update_and_validate_pkl_registry(
+    path: &Path,
+    current: &str,
+    existing_perms: fs::Permissions,
+    args: &RunnerEnvAddArgs,
+    instances: &[String],
+    validate: impl Fn(&Path, &str) -> Result<()>,
+) -> Result<String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Keep relative imports working while evaluating the same bytes we splice.
+    let registry = {
+        let mut snapshot = tempfile::Builder::new()
+            .prefix(".secret-manager-registry-snapshot-")
+            .suffix(".pkl")
+            .tempfile_in(parent)
+            .with_context(|| format!("creating registry snapshot in {}", parent.display()))?;
+        snapshot.write_all(current.as_bytes())?;
+        load_registry(snapshot.path())
+            .with_context(|| format!("evaluate snapshot of {}", path.display()))?
+    };
+    let scope = resolve_target_scope(&registry, args.scope.as_deref())?;
+    ensure_id_absent(&registry, &args.id)?;
+    let scope_exists = registry.scopes.contains_key(&scope);
+
+    let prefixes = candidate_class_prefixes(current, path)?;
+    let scopes_span = find_top_level_scopes_span(current, path)?;
+    if prefixes.is_empty() {
+        bail!(
+            "cannot determine SecretRegistry schema alias or `amends` header in {}; edit the registry manually",
+            path.display()
+        );
+    }
+
+    // Pkl cannot disambiguate competing schemas when `scopes` is untyped.
+    // Ignore only imports that are demonstrably data-only.
+    let has_inheritance = prefixes.iter().any(|c| c.prefix.is_empty());
+    let schema_prefixes: Vec<(String, &CandidatePrefix)> = prefixes
+        .iter()
+        .filter(|c| module_may_define_classes(parent, c))
+        .map(|c| (canonical_module_id(parent, &c.uri), c))
+        .collect();
+    if schema_prefixes.is_empty() {
+        bail!(
+            "cannot determine SecretRegistry schema module in {}; edit the registry manually",
+            path.display()
+        );
+    }
+    if !schema_prefixes
+        .iter()
+        .all(|(id, _)| id == &schema_prefixes[0].0)
+    {
+        bail!(
+            "ambiguous SecretRegistry schema in {} (multiple distinct schema modules referenced); edit the registry manually",
+            path.display()
+        );
+    }
+
+    let mut last_err = None;
+    for (_, candidate_prefix) in &schema_prefixes {
+        let prefix = candidate_prefix.prefix.as_str();
+        if let Some(span) = &scopes_span
+            && !span.is_compatible_with_prefix(prefix)
+        {
+            last_err = Some(anyhow::anyhow!(
+                "incompatible declared `scopes` type in {} for schema prefix `{prefix}`; edit the registry manually",
+                path.display()
+            ));
+            continue;
+        }
+        let scope_body = render_runner_env_scope_body(
+            &scope,
+            scope_exists,
+            prefix,
+            &args.id,
+            &args.secret,
+            &args.env,
+            instances,
+        );
+        let candidate = splice_scopes_amendment(
+            current,
+            scopes_span.as_ref(),
+            &scope_body,
+            prefix,
+            has_inheritance,
+        );
+
+        let mut temp = tempfile::Builder::new()
+            .prefix(".secret-manager-registry-")
+            .suffix(".pkl")
+            .tempfile_in(parent)
+            .with_context(|| format!("creating candidate registry in {}", parent.display()))?;
+        temp.write_all(candidate.as_bytes())
+            .with_context(|| format!("writing candidate registry for {}", path.display()))?;
+        temp.as_file()
+            .set_permissions(existing_perms.clone())
+            .with_context(|| format!("preserving permissions on {}", path.display()))?;
+        temp.as_file().sync_all()?;
+
+        let updated = match validate(path, &candidate)
+            .and_then(|()| load_registry(temp.path()))
+            .with_context(|| format!("validating updated registry for {}", path.display()))
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let recorded = updated
+            .scopes
+            .get(&scope)
+            .and_then(|s| s.encrypted.get(&args.id))
+            .is_some_and(|entry| {
+                entry
+                    .runner_file_env
+                    .iter()
+                    .any(|t| t.env == args.env && t.instances == instances)
+            });
+        if !recorded {
+            last_err = Some(anyhow::anyhow!(
+                "updated registry {} evaluated without recording `{}` in scope `{scope}`; refusing to modify file",
+                path.display(),
+                args.id
+            ));
+            continue;
+        }
+
+        let on_disk = fs::symlink_metadata(path)
+            .with_context(|| format!("rechecking registry {}", path.display()))?;
+        if !on_disk.is_file()
+            || on_disk.permissions() != existing_perms
+            || fs::read(path).with_context(|| format!("rereading registry {}", path.display()))?
+                != current.as_bytes()
+        {
+            bail!(
+                "registry {} changed during validation; refusing to replace it",
+                path.display()
+            );
+        }
+        temp.persist(path)
+            .map_err(|err| anyhow::anyhow!("replacing {}: {}", path.display(), err.error))?;
+        return Ok(scope);
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("failed to validate updated registry {}", path.display())
+    }))
+}
+
+fn canonical_module_id(parent: &Path, uri: &str) -> String {
+    if let Some(file_path) = uri.strip_prefix("file://") {
+        return fs::canonicalize(Path::new(file_path))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| uri.to_string());
+    }
+    if uri.contains("://") {
+        return uri.to_string();
+    }
+    fs::canonicalize(parent.join(uri))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| uri.to_string())
+}
+
+/// Return true if the candidate module may define or re-export Pkl classes
+/// (including empty classes like `class EnvRegistry {}`, older schema versions
+/// without `runnerFileEnv`, or remote URIs). Only returns false when the target
+/// is a readable local file that passes strict lexing and contains zero
+/// `class`, `typealias`, `amends`, `extends`, or `import` keywords.
+fn module_may_define_classes(parent: &Path, candidate: &CandidatePrefix) -> bool {
+    let local_path = if let Some(file_path) = candidate.uri.strip_prefix("file://") {
+        PathBuf::from(file_path)
+    } else if candidate.uri.contains("://") {
+        return true;
+    } else {
+        parent.join(&candidate.uri)
+    };
+    let Ok(src) = fs::read_to_string(&local_path) else {
+        return true;
+    };
+    let Ok(stripped) = strip_pkl_comments_strict(&src, &local_path) else {
+        return true;
+    };
+    contains_pkl_keyword(
+        &stripped,
+        &["class", "typealias", "amends", "extends", "import"],
+    )
+}
+
+fn contains_pkl_keyword(stripped: &str, keywords: &[&str]) -> bool {
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = skip_plain_pkl_string(bytes, i);
+            continue;
+        }
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
+        if at_word_start {
+            let rest = &stripped[i..];
+            for kw in keywords {
+                if rest.starts_with(kw) && is_ident_boundary_byte(bytes.get(i + kw.len())) {
+                    return true;
+                }
+            }
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+struct ScopesSpan {
+    /// Byte offset of the first `{` of the top-level `scopes` block.
+    open_brace: usize,
+    /// Byte offset immediately after the last closing `}` (including chained `{ ... }`).
+    close_end: usize,
+    /// True when written as `scopes { ... }` without `=` (normalized to
+    /// `scopes = (super.scopes) { ... }` when inheriting, or
+    /// `scopes = new Mapping<String, <prefix>EnvRegistry> { ... }` when standalone).
+    is_amendment_block: bool,
+    /// True when written with bare `= new { ... }` (rewritten to `= new Mapping { ... }`
+    /// so official Pkl can infer the amended parent type across chained `{ ... }`).
+    needs_mapping_type: bool,
+    /// Optional declared type annotation on `scopes` (comment-stripped).
+    type_annotation: Option<String>,
+    /// Optional explicit `Mapping<...>` type on the RHS `new Mapping<...>` initializer.
+    rhs_mapping_type: Option<String>,
+}
+
+impl ScopesSpan {
+    fn is_compatible_with_prefix(&self, prefix: &str) -> bool {
+        let check = |ty: &str| is_compatible_scopes_type(ty, prefix);
+        self.type_annotation.as_deref().is_none_or(check)
+            && self.rhs_mapping_type.as_deref().is_none_or(check)
+    }
+}
+
+fn is_compatible_scopes_type(ty: &str, prefix: &str) -> bool {
+    let compact: String = ty.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact == "Mapping"
+        || compact == "Any"
+        || compact == format!("Mapping<String,{prefix}EnvRegistry>")
+        || compact == format!("Mapping<Any,{prefix}EnvRegistry>")
+}
+
+/// Insert a `{ ... }` amendment onto an existing top-level `scopes` definition
+/// so both official Pkl and `pklr` accept the updated module without duplicate
+/// `scopes` definitions, or append a `scopes` definition when absent.
+fn splice_scopes_amendment(
+    current: &str,
+    span: Option<&ScopesSpan>,
+    scope_body: &str,
+    class_prefix: &str,
+    has_inheritance: bool,
+) -> String {
+    if let Some(span) = span {
+        let mut out = String::with_capacity(current.len() + scope_body.len() + 128);
+        if span.is_amendment_block {
+            out.push_str(&current[..span.open_brace]);
+            if has_inheritance {
+                out.push_str("= (super.scopes) ");
+            } else {
+                out.push_str(&format!(
+                    "= new Mapping<String, {class_prefix}EnvRegistry> "
+                ));
+            }
+            out.push_str(&current[span.open_brace..span.close_end]);
+        } else if span.needs_mapping_type {
+            out.push_str(&current[..span.open_brace]);
+            if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
+                out.push(' ');
+            }
+            out.push_str(&format!("Mapping<String, {class_prefix}EnvRegistry> "));
+            out.push_str(&current[span.open_brace..span.close_end]);
+        } else {
+            out.push_str(&current[..span.close_end]);
+        }
+        out.push_str(" {\n  // Added by `secret-manager forgejo runner-env add`.\n");
+        out.push_str(scope_body);
+        out.push('}');
+        out.push_str(&current[span.close_end..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let mut out = current.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if has_inheritance {
+        out.push_str("\n// Added by `secret-manager forgejo runner-env add`.\nscopes {\n");
+    } else {
+        out.push_str(&format!(
+            "\n// Added by `secret-manager forgejo runner-env add`.\nscopes: Mapping<String, {class_prefix}EnvRegistry> = new Mapping<String, {class_prefix}EnvRegistry> {{\n"
+        ));
+    }
+    out.push_str(scope_body);
+    out.push_str("}\n");
+    out
+}
+
+/// Advance past a Pkl block comment starting at `/*` (Pkl block comments are
+/// non-nested and close at the first `*/`), returning the byte offset
+/// immediately after `*/` or `None` if unterminated.
+fn skip_pkl_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strip Pkl `//` line comments (terminated by LF or CR) and non-nested
+/// `/* ... */` block comments under the strict-refusal grammar: only plain
+/// single-line interpolation-free `"..."` string literals are allowed;
+/// shebangs/raw strings (`#`), backtick identifiers, triple-quoted strings
+/// (`"""..."""`), string interpolations (`\(`), and unterminated strings or
+/// block comments are refused before rewriting.
+fn strip_pkl_comments_strict(src: &str, path: &Path) -> Result<String> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let Some(end) = skip_pkl_block_comment(bytes, i) else {
+                bail!(
+                    "unterminated Pkl block comment in {}; edit the registry manually",
+                    path.display()
+                );
+            };
+            i = end;
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'`' {
+            bail!(
+                "unsupported backtick-quoted Pkl identifier in {}; edit the registry manually",
+                path.display()
+            );
+        }
+        if bytes[i] == b'#' {
+            bail!(
+                "unsupported raw-string Pkl syntax in {}; edit the registry manually",
+                path.display()
+            );
+        }
+        if bytes[i] == b'"' {
+            if bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+                bail!(
+                    "unsupported triple-quoted Pkl string in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+            out.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '\n' || ch == '\r' {
+                    bail!(
+                        "unterminated Pkl string literal in {}; edit the registry manually",
+                        path.display()
+                    );
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' {
+                    if i >= bytes.len() {
+                        bail!(
+                            "unterminated Pkl string escape in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    let esc = src[i..].chars().next().unwrap();
+                    if esc == '(' {
+                        bail!(
+                            "unsupported Pkl string interpolation in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    out.push(esc);
+                    i += esc.len_utf8();
+                } else if ch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                bail!(
+                    "unterminated Pkl string literal in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+            continue;
+        }
+        if bytes[i] == b'@' {
+            bail!(
+                "unsupported Pkl annotation in {}; edit the registry manually",
+                path.display()
+            );
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+enum ScopesRhsKind {
+    Unsupported,
+    BareNew,
+    TypedOrSuper(Option<String>),
+}
+
+/// Classify the RHS header between `=` and the opening `{` of a top-level
+/// `scopes` assignment (`new`, `new Mapping`, `new Mapping<...>`,
+/// `(super.scopes)`), rejecting conditionals or arbitrary expressions.
+fn classify_scopes_rhs_header(header: &str, path: &Path) -> ScopesRhsKind {
+    let Ok(cleaned) = strip_pkl_comments_strict(header, path) else {
+        return ScopesRhsKind::Unsupported;
+    };
+    let trimmed = cleaned.trim();
+    if trimmed == "new" {
+        return ScopesRhsKind::BareNew;
+    }
+    if trimmed == "(super.scopes)" || trimmed == "super.scopes" {
+        return ScopesRhsKind::TypedOrSuper(None);
+    }
+    if let Some(rest) = trimmed.strip_prefix("new")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let ty = rest.trim();
+        if ty == "Mapping" || (ty.starts_with("Mapping<") && ty.ends_with('>')) {
+            return ScopesRhsKind::TypedOrSuper(Some(ty.to_string()));
+        }
+    }
+    ScopesRhsKind::Unsupported
+}
+
+/// Find the span of a top-level `scopes` property (including any chained
+/// `{ ... }` object amendments). Returns `Err` if a top-level `scopes`
+/// definition uses an unsupported expression form (such as `if (...) ...`).
+fn find_top_level_scopes_span(src: &str, path: &Path) -> Result<Option<ScopesSpan>> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut line_start = true;
+    let mut in_scopes = false;
+    let mut colon_pos: Option<usize> = None;
+    let mut equals_pos: Option<usize> = None;
+    let mut needs_mapping_type = false;
+    let mut type_annotation: Option<String> = None;
+    let mut rhs_mapping_type: Option<String> = None;
+    let mut first_open_brace: Option<usize> = None;
+    let mut scopes_body_started = false;
+    let mut last_scopes_close: Option<usize> = None;
+
+    while i < bytes.len() {
+        // Skip line comments (terminated by LF or CR).
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip non-nested block comments.
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let Some(end) = skip_pkl_block_comment(bytes, i) else {
+                bail!(
+                    "unterminated Pkl block comment in {}; edit the registry manually",
+                    path.display()
+                );
+            };
+            i = end;
+            continue;
+        }
+        // Skip plain string literals (strict preflight already rejected raw,
+        // triple-quoted, and interpolated strings).
+        if bytes[i] == b'"' {
+            i = skip_plain_pkl_string(bytes, i);
+            line_start = false;
+            continue;
+        }
+
+        if depth == 0
+            && let (Some(open_brace), Some(close_end)) = (first_open_brace, last_scopes_close)
+        {
+            if bytes[i].is_ascii_whitespace() {
+                if bytes[i] == b'\n' {
+                    line_start = true;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                // Chained amendment `{ ... }` belonging to the same `scopes` property.
+                depth = 1;
+                in_scopes = true;
+                scopes_body_started = true;
+                i += 1;
+                line_start = false;
+                continue;
+            }
+            return Ok(Some(ScopesSpan {
+                open_brace,
+                close_end,
+                is_amendment_block: equals_pos.is_none(),
+                needs_mapping_type,
+                type_annotation,
+                rhs_mapping_type,
+            }));
+        }
+
+        if depth == 0 && line_start {
+            if bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            for modifier in ["fixed", "hidden"] {
+                if src[i..].starts_with(modifier)
+                    && bytes
+                        .get(i + modifier.len())
+                        .is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    i += modifier.len();
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            if src[i..].starts_with("scopes") {
+                let after = i + "scopes".len();
+                let next_ok = bytes.get(after).is_some_and(|b| {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b':' | b'=' | b'{')
+                        || (*b == b'/' && matches!(bytes.get(after + 1), Some(b'/' | b'*')))
+                });
+                if next_ok {
+                    in_scopes = true;
+                    colon_pos = None;
+                    equals_pos = None;
+                    type_annotation = None;
+                    rhs_mapping_type = None;
+                    first_open_brace = None;
+                    scopes_body_started = false;
+                    i = after;
+                    line_start = false;
+                    continue;
+                }
+            }
+            line_start = false;
+        } else if depth == 0
+            && !in_scopes
+            && (i == 0 || is_ident_boundary_byte(bytes.get(i - 1)))
+            && !(i > 0 && bytes[i - 1] == b'.')
+            && src[i..].starts_with("scopes")
+            && is_ident_boundary_byte(bytes.get(i + "scopes".len()))
+        {
+            let mut peek = i + "scopes".len();
+            while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
+                peek += 1;
+            }
+            if matches!(bytes.get(peek), Some(b':' | b'{'))
+                || (bytes.get(peek) == Some(&b'=') && bytes.get(peek + 1) != Some(&b'='))
+                || (bytes.get(peek) == Some(&b'/')
+                    && matches!(bytes.get(peek + 1), Some(b'/' | b'*')))
+            {
+                bail!(
+                    "unsupported inline `scopes` syntax in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+        }
+
+        match bytes[i] {
+            b':' if in_scopes
+                && !scopes_body_started
+                && equals_pos.is_none()
+                && colon_pos.is_none() =>
+            {
+                colon_pos = Some(i);
+            }
+            b'=' if in_scopes && !scopes_body_started && equals_pos.is_none() => {
+                if let Some(colon) = colon_pos {
+                    let cleaned = strip_pkl_comments_strict(&src[colon + 1..i], path)?;
+                    type_annotation = Some(cleaned.trim().to_string());
+                }
+                equals_pos = Some(i);
+            }
+            b'{' => {
+                if in_scopes && first_open_brace.is_none() {
+                    if let Some(eq) = equals_pos {
+                        let header = &src[eq + 1..i];
+                        match classify_scopes_rhs_header(header, path) {
+                            ScopesRhsKind::BareNew => {
+                                needs_mapping_type = true;
+                                rhs_mapping_type = None;
+                            }
+                            ScopesRhsKind::TypedOrSuper(ty) => {
+                                needs_mapping_type = false;
+                                rhs_mapping_type = ty;
+                            }
+                            ScopesRhsKind::Unsupported => bail!(
+                                "unsupported top-level `scopes` expression in {}; edit the registry manually",
+                                path.display()
+                            ),
+                        }
+                    } else if let Some(colon) = colon_pos {
+                        let cleaned = strip_pkl_comments_strict(&src[colon + 1..i], path)?;
+                        type_annotation = Some(cleaned.trim().to_string());
+                    }
+                    first_open_brace = Some(i);
+                }
+                depth += 1;
+                if in_scopes {
+                    scopes_body_started = true;
+                }
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if in_scopes && scopes_body_started && depth == 0 {
+                    last_scopes_close = Some(i + 1);
+                    in_scopes = false;
+                }
+            }
+            b'\n' | b'\r' => {
+                line_start = true;
+            }
+            b';' if depth == 0 && !in_scopes => {
+                line_start = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_scopes {
+        bail!(
+            "unsupported top-level `scopes` expression in {}; edit the registry manually",
+            path.display()
+        );
+    }
+
+    Ok(match (first_open_brace, last_scopes_close) {
+        (Some(open_brace), Some(close_end)) => Some(ScopesSpan {
+            open_brace,
+            close_end,
+            is_amendment_block: equals_pos.is_none(),
+            needs_mapping_type,
+            type_annotation,
+            rhs_mapping_type,
+        }),
+        _ => None,
+    })
+}
+
+/// Advance past a plain single-line `"..."` Pkl string literal starting at `"`.
+fn skip_plain_pkl_string(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn is_pkl_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Reject import aliases that shadow Pkl built-ins or keywords referenced by
+/// generated snippets (`Mapping`, `Listing`, `String`, etc.).
+fn is_reserved_pkl_alias(alias: &str) -> bool {
+    matches!(
+        alias,
+        "Any"
+            | "Boolean"
+            | "DataSize"
+            | "Duration"
+            | "Dynamic"
+            | "Float"
+            | "Int"
+            | "List"
+            | "Listing"
+            | "Map"
+            | "Mapping"
+            | "Module"
+            | "Null"
+            | "Object"
+            | "Pair"
+            | "Regex"
+            | "Set"
+            | "String"
+            | "Typed"
+            | "false"
+            | "module"
+            | "new"
+            | "nothing"
+            | "null"
+            | "outer"
+            | "super"
+            | "this"
+            | "true"
+            | "unknown"
+    )
+}
+
+fn is_ident_boundary_byte(b: Option<&u8>) -> bool {
+    b.is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || *b >= 0x80))
+}
+
+struct CandidatePrefix {
+    prefix: String,
+    uri: String,
+}
+
+/// Parse a plain single-line `"..."` Pkl URI literal (no backslash escapes or
+/// embedded newlines; raw, triple-quoted, and interpolated strings were already
+/// rejected by `strip_pkl_comments_strict`).
+fn parse_plain_pkl_uri<'a>(
+    stripped: &'a str,
+    start: usize,
+    keyword: &str,
+    path: &Path,
+) -> Result<(&'a str, usize)> {
+    let bytes = stripped.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        bail!(
+            "unsupported Pkl `{keyword}` syntax in {}; edit the registry manually",
+            path.display()
+        );
+    }
+    let uri_start = start + 1;
+    let mut j = uri_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'"' => return Ok((&stripped[uri_start..j], j + 1)),
+            b'\\' | b'\n' | b'\r' => {
+                bail!(
+                    "unsupported Pkl `{keyword}` URI literal in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+            _ => j += 1,
+        }
+    }
+    bail!(
+        "unterminated Pkl `{keyword}` URI literal in {}; edit the registry manually",
+        path.display()
+    )
+}
+
+/// Collect candidate Pkl class prefixes under a strict-refusal grammar:
+/// only exact plain `import "..." [as <Ident>]` and `amends|extends "..."`
+/// forms are accepted; any other Pkl syntax (raw strings `#"..."#`,
+/// triple-quoted strings, backtick identifiers, string interpolations `\(...)`,
+/// `import*`, nested/expression `import(...)`, duplicate aliases) is rejected
+/// before writing.
+fn candidate_class_prefixes(current: &str, path: &Path) -> Result<Vec<CandidatePrefix>> {
+    let stripped = strip_pkl_comments_strict(current, path)?;
+    if contains_pkl_keyword(&stripped, &["class", "typealias"]) {
+        bail!(
+            "unsupported local Pkl `class`/`typealias` declaration in {}; edit the registry manually",
+            path.display()
+        );
+    }
+    let bytes = stripped.as_bytes();
+    let mut prefixes: Vec<CandidatePrefix> = Vec::new();
+    let mut inheritance: Option<String> = None;
+    let mut i = 0;
+    let mut depth: usize = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = skip_plain_pkl_string(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        let at_word_start = i == 0 || is_ident_boundary_byte(bytes.get(i - 1));
+        let rest = &stripped[i..];
+        let matched = if at_word_start
+            && rest.starts_with("import")
+            && is_ident_boundary_byte(bytes.get(i + "import".len()))
+        {
+            Some("import")
+        } else if at_word_start
+            && rest.starts_with("amends")
+            && is_ident_boundary_byte(bytes.get(i + "amends".len()))
+        {
+            Some("amends")
+        } else if at_word_start
+            && rest.starts_with("extends")
+            && is_ident_boundary_byte(bytes.get(i + "extends".len()))
+        {
+            Some("extends")
+        } else {
+            None
+        };
+
+        if let Some(kw) = matched {
+            if depth != 0 {
+                bail!(
+                    "unsupported nested or expression Pkl `{kw}` syntax in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+            let mut j = i + kw.len();
+            if kw == "import" && bytes.get(j) == Some(&b'*') {
+                bail!(
+                    "unsupported Pkl `import*` syntax in {}; edit the registry manually",
+                    path.display()
+                );
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let (uri, next_j) = parse_plain_pkl_uri(&stripped, j, kw, path)?;
+            j = next_j;
+
+            if kw == "import" {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let prefix = if stripped[j..].starts_with("as")
+                    && is_ident_boundary_byte(bytes.get(j + 2))
+                {
+                    j += 2;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let alias_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    let alias = &stripped[alias_start..j];
+                    if !is_pkl_ident(alias)
+                        || !is_ident_boundary_byte(bytes.get(j))
+                        || is_reserved_pkl_alias(alias)
+                    {
+                        bail!(
+                            "unsupported Pkl `import ... as` alias `{alias}` in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    format!("{alias}.")
+                } else {
+                    // Implicit Pkl import alias: filename stem without `.pkl`.
+                    let file_part = uri.rsplit('/').next().unwrap_or(uri);
+                    let stem = file_part.strip_suffix(".pkl").unwrap_or(file_part);
+                    if !is_pkl_ident(stem) || is_reserved_pkl_alias(stem) {
+                        bail!(
+                            "unsupported implicit Pkl import alias `{uri}` in {}; edit the registry manually",
+                            path.display()
+                        );
+                    }
+                    format!("{stem}.")
+                };
+                if prefixes.iter().any(|c| c.prefix == prefix) {
+                    bail!(
+                        "duplicate Pkl import alias `{prefix}` in {}; edit the registry manually",
+                        path.display()
+                    );
+                }
+                prefixes.push(CandidatePrefix {
+                    prefix,
+                    uri: uri.to_string(),
+                });
+            } else {
+                if inheritance.is_some() {
+                    bail!(
+                        "multiple Pkl `amends`/`extends` headers in {}; edit the registry manually",
+                        path.display()
+                    );
+                }
+                inheritance = Some(uri.to_string());
+            }
+            i = j;
+            continue;
+        }
+
+        let ch = stripped[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    if let Some(uri) = inheritance {
+        prefixes.push(CandidatePrefix {
+            prefix: String::new(),
+            uri,
+        });
+    }
+    Ok(prefixes)
+}
+
+fn render_runner_env_scope_body(
+    scope: &str,
+    scope_exists: bool,
+    class_prefix: &str,
+    id: &str,
+    secret: &str,
+    env: &str,
+    instances: &[String],
+) -> String {
     let source_name = secret
         .strip_prefix("age/secrets/modules/")
         .and_then(|s| s.strip_suffix(".age"))
         .unwrap_or(id);
-    format!(
-        "\n// Added by `secret-manager forgejo runner-env add`.\nscopes = (scopes) {{\n  [\"can\"] = (scopes[\"can\"]) {{\n    encrypted = (scopes[\"can\"].encrypted) {{\n      [{}] = new S.EncryptedSecret {{\n        source = new S.Source {{ kind = \"module\"; name = {}; relative = {} }}\n        runnerFileEnv = new Listing {{ new S.RunnerFileEnvTarget {{ env = {}; instances = new Listing {{ {} }} }} }}\n      }}\n    }}\n  }}\n}}\n",
-        pkl::string_literal(id),
-        pkl::string_literal(source_name),
-        pkl::string_literal(secret),
-        pkl::string_literal(env),
-        instances
-            .iter()
-            .map(|v| pkl::string_literal(v))
-            .collect::<Vec<_>>()
-            .join("; ")
-    )
+    let scope_lit = pkl::string_literal(scope);
+    let id_lit = pkl::string_literal(id);
+    let source_lit = pkl::string_literal(source_name);
+    let secret_lit = pkl::string_literal(secret);
+    let env_lit = pkl::string_literal(env);
+    let instances_list = instances
+        .iter()
+        .map(|v| pkl::string_literal(v))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let entry = format!(
+        "      [{id_lit}] = new {class_prefix}EncryptedSecret {{\n        source = new {class_prefix}Source {{ kind = \"module\"; name = {source_lit}; relative = {secret_lit} }}\n        runnerFileEnv = new Listing {{ new {class_prefix}RunnerFileEnvTarget {{ env = {env_lit}; instances = new Listing {{ {instances_list} }} }} }}\n      }}"
+    );
+    if scope_exists {
+        format!("  [{scope_lit}] {{\n    encrypted {{\n{entry}\n    }}\n  }}\n")
+    } else {
+        format!(
+            "  [{scope_lit}] = new {class_prefix}EnvRegistry {{\n    encrypted {{\n{entry}\n    }}\n  }}\n"
+        )
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -403,20 +1510,14 @@ fn render_registry_nix(registry: &SecretRegistry, source: &Path) -> String {
         "# Generated from {}; do not edit by hand.\n{{\n",
         source.display()
     );
-    if let Some(scope) = registry
-        .can_personal_pc_env
-        .as_ref()
-        .or_else(|| registry.scopes.get("can"))
-    {
+    // Preserve deprecated root projections only when explicitly authored in a
+    // legacy registry; generic `scopes`-based registries emit only `scopes`.
+    if let Some(scope) = registry.can_personal_pc_env.as_ref() {
         out.push_str("  canPersonalPcEnv = ");
         render_env_registry(&mut out, scope, 2);
         out.push_str(";\n");
     }
-    if let Some(scope) = registry
-        .shared_personal_pc_env
-        .as_ref()
-        .or_else(|| registry.scopes.get("shared"))
-    {
+    if let Some(scope) = registry.shared_personal_pc_env.as_ref() {
         out.push_str("  sharedPersonalPcEnv = ");
         render_env_registry(&mut out, scope, 2);
         out.push_str(";\n");
@@ -660,10 +1761,16 @@ fn indent(out: &mut String, level: usize) {
 }
 
 fn nix_attr_name(name: &str) -> String {
-    if name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
+    const NIX_KEYWORDS: &[&str] = &[
+        "assert", "else", "if", "in", "inherit", "let", "or", "rec", "then", "with",
+    ];
+    let mut chars = name.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !NIX_KEYWORDS.contains(&name);
+    if valid_ident {
         name.to_string()
     } else {
         format!("\"{}\"", nix_string(name))
@@ -761,6 +1868,1009 @@ mod tests {
         assert!(rendered.contains("runnerFileEnv"));
         assert!(rendered.contains("COPR_TOKEN_FILE"));
         assert!(rendered.contains("nixTrusted"));
+        assert!(!rendered.contains("canPersonalPcEnv"));
+        assert!(!rendered.contains("sharedPersonalPcEnv"));
+    }
+
+    #[test]
+    fn deprecated_root_projections_are_omitted_unless_explicitly_authored() {
+        let mut registry = SecretRegistry {
+            scopes: BTreeMap::from([("team".to_string(), EnvRegistry::default())]),
+            can_personal_pc_env: None,
+            shared_personal_pc_env: None,
+        };
+        let json = serde_json::to_value(&registry).unwrap();
+        assert!(json.get("canPersonalPcEnv").is_none());
+        assert!(json.get("sharedPersonalPcEnv").is_none());
+        assert!(json.get("scopes").is_some());
+
+        registry.can_personal_pc_env = Some(EnvRegistry::default());
+        let legacy_nix = render_registry_nix(&registry, Path::new("legacy.pkl"));
+        assert!(legacy_nix.contains("canPersonalPcEnv = "));
+        assert!(!legacy_nix.contains("sharedPersonalPcEnv = "));
+
+        let block = render_runner_env_scope_body(
+            "team",
+            true,
+            "",
+            "ci-token",
+            "age/secrets/modules/ci/token.age",
+            "CI_TOKEN_FILE",
+            &["runnerA".to_string()],
+        );
+        assert!(block.contains("[\"team\"] {"));
+        assert!(block.contains("new EncryptedSecret {"));
+        assert!(!block.contains("[\"can\"]"));
+
+        let new_scope_block = render_runner_env_scope_body(
+            "ops",
+            false,
+            "S.",
+            "ops-token",
+            "age/secrets/modules/ops/token.age",
+            "OPS_TOKEN_FILE",
+            &["runnerA".to_string()],
+        );
+        assert!(new_scope_block.contains("[\"ops\"] = new S.EnvRegistry {"));
+        assert!(!new_scope_block.contains("scopes[\"ops\"]"));
+    }
+
+    #[test]
+    fn resolve_target_scope_preserves_legacy_can_default_and_disambiguates_generic() {
+        let legacy = SecretRegistry {
+            scopes: BTreeMap::from([
+                ("can".to_string(), EnvRegistry::default()),
+                ("shared".to_string(), EnvRegistry::default()),
+            ]),
+            can_personal_pc_env: Some(EnvRegistry::default()),
+            shared_personal_pc_env: Some(EnvRegistry::default()),
+        };
+        assert_eq!(resolve_target_scope(&legacy, None).unwrap(), "can");
+
+        let generic_multi = SecretRegistry {
+            scopes: BTreeMap::from([
+                ("alpha".to_string(), EnvRegistry::default()),
+                ("beta".to_string(), EnvRegistry::default()),
+            ]),
+            can_personal_pc_env: None,
+            shared_personal_pc_env: None,
+        };
+        assert!(resolve_target_scope(&generic_multi, None).is_err());
+        assert_eq!(
+            resolve_target_scope(&generic_multi, Some("beta")).unwrap(),
+            "beta"
+        );
+
+        let generic_with_default = SecretRegistry {
+            scopes: BTreeMap::from([
+                ("default".to_string(), EnvRegistry::default()),
+                ("team".to_string(), EnvRegistry::default()),
+            ]),
+            can_personal_pc_env: None,
+            shared_personal_pc_env: None,
+        };
+        assert!(resolve_target_scope(&generic_with_default, None).is_err());
+    }
+
+    #[test]
+    fn runner_env_add_rejects_conditional_scopes_and_serializes_concurrent_writers() {
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let schema_str = schema.display();
+        let dir = tempfile::tempdir().unwrap();
+
+        let conditional = dir.path().join("conditional.pkl");
+        let original = format!(
+            "amends \"{schema_str}\"\nimport \"{schema_str}\" as S\nscopes = if (false) new {{ [\"a\"] = new S.EnvRegistry {{}} }} else new {{ [\"b\"] = new S.EnvRegistry {{}} }}\n"
+        );
+        fs::write(&conditional, &original).unwrap();
+        assert!(
+            RunnerEnvAddArgs {
+                registry: conditional.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/modules/demo-token.age".to_string(),
+                instances: vec!["runnerA".to_string()],
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("b".to_string()),
+            }
+            .run()
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&conditional).unwrap(), original);
+
+        let shared = dir.path().join("concurrent.pkl");
+        fs::write(
+            &shared,
+            format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\nscopes = new {{ [\"team\"] = new S.EnvRegistry {{}} }}\n"),
+        )
+        .unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|idx| {
+                let path = shared.clone();
+                std::thread::spawn(move || {
+                    RunnerEnvAddArgs {
+                        registry: path,
+                        id: format!("tok-{idx}"),
+                        secret: format!("age/secrets/modules/tok-{idx}.age"),
+                        instances: vec!["runnerA".to_string()],
+                        env: format!("TOK_{idx}_FILE"),
+                        scope: Some("team".to_string()),
+                    }
+                    .run()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let loaded = load_registry(&shared).unwrap();
+        for idx in 0..8 {
+            assert!(
+                loaded.scopes["team"]
+                    .encrypted
+                    .contains_key(&format!("tok-{idx}")),
+                "missing concurrent entry tok-{idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_env_add_preserves_concurrent_registry_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        fs::copy(schema, dir.path().join("SecretRegistry.pkl")).unwrap();
+        let path = dir.path().join("registry.pkl");
+        let current = "amends \"SecretRegistry.pkl\"\nscopes { [\"team\"] = new EnvRegistry {} }\n";
+        let concurrent = current.replace(
+            "[\"team\"] = new EnvRegistry {}",
+            "[\"team\"] = new EnvRegistry {}\n  [\"ops\"] = new EnvRegistry {}",
+        );
+        let args = RunnerEnvAddArgs {
+            registry: path.clone(),
+            id: "demo-token".into(),
+            secret: "age/secrets/modules/demo-token.age".into(),
+            instances: vec!["runnerA".into()],
+            env: "DEMO_TOKEN_FILE".into(),
+            scope: None,
+        };
+
+        for edit_before_evaluation in [false, true] {
+            fs::write(&path, current).unwrap();
+            let permissions = fs::symlink_metadata(&path).unwrap().permissions();
+            if edit_before_evaluation {
+                fs::write(&path, &concurrent).unwrap();
+            }
+            let err = update_and_validate_pkl_registry(
+                &path,
+                current,
+                permissions,
+                &args,
+                &args.instances,
+                |path, candidate| {
+                    validate_with_official_pkl(path, candidate)?;
+                    fs::write(path, &concurrent)?;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.to_string().contains("changed during validation"),
+                "{err:#}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn runner_env_add_evaluates_for_empty_new_existing_and_legacy_scopes() {
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let schema_str = schema.display();
+        let dir = tempfile::tempdir().unwrap();
+        fs::copy(&schema, dir.path().join("SecretRegistry.pkl")).unwrap();
+
+        for (file, header, initial, scope) in [
+            (
+                "empty.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "",
+                None,
+            ),
+            (
+                "new-named.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes = new { [\"team\"] = new S.EnvRegistry {} }\n",
+                Some("ops".to_string()),
+            ),
+            (
+                "existing.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes = new { [\"team\"] = new S.EnvRegistry {} }\n",
+                Some("team".to_string()),
+            ),
+            (
+                "amend-block.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "amend-after-comparison.pkl",
+                "amends \"SecretRegistry.pkl\"\n".to_string(),
+                "local isEmpty = scopes == new Mapping {}\nscopes {\n  [\"team\"] = new EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "commented-rhs.pkl",
+                format!("amends \"{schema_str}\"\nimport \"{schema_str}\" as S\n"),
+                "scopes = /* note */ new {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "legacy-canix.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "scopes: Mapping<String, S.EnvRegistry> = new {\n  [\"can\"] = new S.EnvRegistry {}\n  [\"shared\"] = new S.EnvRegistry {}\n}\ncanPersonalPcEnv: S.EnvRegistry = scopes[\"can\"]\nsharedPersonalPcEnv: S.EnvRegistry = scopes[\"shared\"]\n",
+                None,
+            ),
+            (
+                "standalone-import-empty.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "",
+                None,
+            ),
+            (
+                "standalone-import-block.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "scopes {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+            (
+                "fixed-scopes.pkl",
+                format!("import \"{schema_str}\" as S\n"),
+                "fixed scopes: Mapping<String, S.EnvRegistry> = new {\n  [\"team\"] = new S.EnvRegistry {}\n}\n",
+                Some("team".to_string()),
+            ),
+        ] {
+            let path = dir.path().join(file);
+            fs::write(&path, format!("{header}{initial}")).unwrap();
+            RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/modules/demo-token.age".to_string(),
+                instances: vec!["runnerA".to_string()],
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: scope.clone(),
+            }
+            .run()
+            .unwrap();
+            let loaded = load_registry(&path).unwrap();
+            let expected_scope = match (file, scope.as_deref()) {
+                ("legacy-canix.pkl", None) => "can",
+                (_, Some(s)) => s,
+                (_, None) => "default",
+            };
+            assert!(
+                loaded.scopes[expected_scope]
+                    .encrypted
+                    .contains_key("demo-token"),
+                "missing demo-token in {file} scope {expected_scope}"
+            );
+            // A second add into the same file must also evaluate cleanly.
+            RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "second-token".to_string(),
+                secret: "age/secrets/modules/second-token.age".to_string(),
+                instances: vec!["runnerB".to_string()],
+                env: "SECOND_TOKEN_FILE".to_string(),
+                scope: Some(expected_scope.to_string()),
+            }
+            .run()
+            .unwrap();
+            let loaded_twice = load_registry(&path).unwrap();
+            assert!(
+                loaded_twice.scopes[expected_scope]
+                    .encrypted
+                    .contains_key("second-token"),
+                "missing second-token in {file} scope {expected_scope}"
+            );
+            validate_with_official_pkl(&path, &fs::read_to_string(&path).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn runner_env_add_enforces_inherited_key_constraints_and_requires_pkl() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let constrained = fs::read_to_string(schema).unwrap().replace(
+            "encrypted: Mapping<String, EncryptedSecret>",
+            "encrypted: Mapping<String(startsWith(\"safe-\")), EncryptedSecret>",
+        );
+        fs::write(dir.path().join("Constrained.pkl"), constrained).unwrap();
+        let path = dir.path().join("registry.pkl");
+        let initial = b"amends \"Constrained.pkl\"\noutput { value = \"ignored\" }\n";
+        fs::write(&path, initial).unwrap();
+        let args = |id: &str| RunnerEnvAddArgs {
+            registry: path.clone(),
+            id: id.to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        };
+        let assert_unchanged = || {
+            assert_eq!(fs::read(&path).unwrap(), initial);
+            assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".secret-manager-registry-")
+            }));
+        };
+        let err = args("demo-token").run().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("startsWith(\"safe-\")"),
+            "{err:#}"
+        );
+        assert_unchanged();
+
+        let err = args("safe-demo")
+            .run_with_validator(|target, candidate| {
+                assert_eq!(target, path.canonicalize().unwrap());
+                assert!(candidate.contains("safe-demo"));
+                validate_with_official_pkl_with_bin(
+                    target,
+                    candidate,
+                    &dir.path().join("missing-pkl"),
+                )
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ensure `pkl` is on PATH"),
+            "{err:#}"
+        );
+        assert_unchanged();
+
+        args("safe-demo").run().unwrap();
+        assert!(
+            load_registry(&path).unwrap().scopes["team"]
+                .encrypted
+                .contains_key("safe-demo")
+        );
+        validate_with_official_pkl(&path, &fs::read_to_string(&path).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn runner_env_add_validates_using_the_final_file_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("uri #%? café");
+        fs::create_dir(&parent).unwrap();
+        let schema_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        let schema = format!(
+            "import \"pkl:reflect\"\n{}",
+            fs::read_to_string(schema_path).unwrap()
+        );
+        let path = parent.join("registry.pkl");
+        let initial = "amends \"SecretRegistry.pkl\"\n";
+        for (negation, suffix) in [
+            ("!", "/registry.pkl"),
+            ("", "/uri%20%23%25%3F%20café/registry.pkl"),
+        ] {
+            let constrained = schema.replace(
+                "scopes: Mapping<String, EnvRegistry>",
+                &format!(
+                    "scopes: Mapping<String, EnvRegistry>(isEmpty || {negation}reflect.moduleOf(module).uri.endsWith(\"{suffix}\"))"
+                ),
+            );
+            fs::write(parent.join("SecretRegistry.pkl"), constrained).unwrap();
+            fs::write(&path, initial).unwrap();
+            let result = RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "demo-token".into(),
+                secret: "age/secrets/demo.age".into(),
+                env: "DEMO_TOKEN_FILE".into(),
+                scope: Some("team".into()),
+                instances: vec!["runnerA".into()],
+            }
+            .run();
+            if negation == "!" {
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains("Type constraint"), "{err:#}");
+                assert_eq!(fs::read(&path).unwrap(), initial.as_bytes());
+            } else {
+                result.unwrap();
+                assert!(
+                    load_registry(&path).unwrap().scopes["team"]
+                        .encrypted
+                        .contains_key("demo-token")
+                );
+            }
+        }
+        // Legacy root projections (`canPersonalPcEnv` / `sharedPersonalPcEnv`) must
+        // also be validated under the final URI even when `scopes` itself is unconstrained.
+        let legacy_constrained = schema.replace(
+            "canPersonalPcEnv: EnvRegistry? = null",
+            "canPersonalPcEnv: EnvRegistry?(scopes.isEmpty || !reflect.moduleOf(module).uri.endsWith(\"/registry.pkl\")) = null",
+        );
+        fs::write(parent.join("SecretRegistry.pkl"), legacy_constrained).unwrap();
+        fs::write(&path, initial).unwrap();
+        let err = RunnerEnvAddArgs {
+            registry: path.clone(),
+            id: "demo-token".into(),
+            secret: "age/secrets/demo.age".into(),
+            env: "DEMO_TOKEN_FILE".into(),
+            scope: Some("team".into()),
+            instances: vec!["runnerA".into()],
+        }
+        .run()
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Type constraint"), "{err:#}");
+        assert_eq!(fs::read(&path).unwrap(), initial.as_bytes());
+    }
+
+    #[test]
+    fn runner_env_add_allows_non_string_mapping_keys_and_custom_output_renderers() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkl/SecretRegistry.pkl");
+        fs::copy(schema, dir.path().join("SecretRegistry.pkl")).unwrap();
+        let path = dir.path().join("registry.pkl");
+        for output in [
+            "",
+            "output { value = \"ignored\" }\n",
+            "helper = (x) -> x\nscopes = new Mapping<String, S.EnvRegistry> {\n  [trace(\"other\")] = new S.EnvRegistry {}\n}\noutput { renderer = new JsonRenderer {}; value = new Dynamic { label = trace(\"ok\") } }\n",
+        ] {
+            fs::write(
+                &path,
+                format!("import \"SecretRegistry.pkl\" as S\nreports = new Mapping {{ [1] = \"one\" }}\n{output}"),
+            )
+            .unwrap();
+            RunnerEnvAddArgs {
+                registry: path.clone(),
+                id: "demo-token".into(),
+                secret: "age/secrets/demo.age".into(),
+                env: "DEMO_TOKEN_FILE".into(),
+                scope: Some("team".into()),
+                instances: vec!["runnerA".into()],
+            }
+            .run()
+            .unwrap();
+            assert!(
+                load_registry(&path).unwrap().scopes["team"]
+                    .encrypted
+                    .contains_key("demo-token")
+            );
+            validate_with_official_pkl(&path, &fs::read_to_string(&path).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn runner_env_add_supports_inherited_classes_symlinks_and_preserves_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pkl/SecretRegistry.pkl")
+            .canonicalize()
+            .unwrap();
+        let schema_str = schema.to_str().unwrap();
+        let unrelated = dir.path().join("SecretRegistry.pkl");
+        fs::write(&unrelated, "team = \"team\"\n").unwrap();
+        let real = dir.path().join("registry.pkl");
+        fs::write(
+            &real,
+            format!(
+                "amends \"{schema_str}\"\nimport \"SecretRegistry.pkl\" as S\nscopes = new {{ [S.team] = new EnvRegistry {{}} }}\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("alias.pkl");
+        symlink(&real, &link).unwrap();
+
+        RunnerEnvAddArgs {
+            registry: link.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/modules/demo-token.age".to_string(),
+            instances: vec!["runnerA".to_string()],
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: None,
+        }
+        .run()
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let loaded = load_registry(&real).unwrap();
+        assert!(loaded.scopes["team"].encrypted.contains_key("demo-token"));
+
+        // URI, multiline, custom-alias, and implicit imports must detect aliases accurately.
+        let prefixes_of = |src: &str| -> Vec<String> {
+            candidate_class_prefixes(src, Path::new("test.pkl"))
+                .unwrap()
+                .into_iter()
+                .map(|c| c.prefix)
+                .collect()
+        };
+        assert_eq!(
+            prefixes_of("import \"package://example.com/SecretRegistry.pkl\" as S\n"),
+            vec!["S."]
+        );
+        assert_eq!(
+            prefixes_of("import \"https://example.com/SecretRegistry.pkl\" as S // trailing\n"),
+            vec!["S."]
+        );
+        assert_eq!(
+            prefixes_of("import \"SecretRegistry.pkl\" as\n  S\n"),
+            vec!["S."]
+        );
+        assert_eq!(
+            prefixes_of("import\"SecretRegistry.pkl\"as\n  Registry\n"),
+            vec!["Registry."]
+        );
+        assert_eq!(
+            prefixes_of("import \"SecretRegistry.pkl\"\n"),
+            vec!["SecretRegistry."]
+        );
+        assert_eq!(prefixes_of("amends \"SecretRegistry.pkl\"\n"), vec![""]);
+        // Unsupported import/amend forms must fail closed instead of being skipped.
+        for unsupported in [
+            "import #\"OtherSchema.pkl\"# as Other\n",
+            "import \"OtherSchema.pkl\" as `Other`\n",
+            "import \"OtherSchema.pkl\"as`Other`\n",
+            "import \"\"\"OtherSchema.pkl\"\"\" as Other\n",
+            "import* \"Other*.pkl\" as Others\n",
+            "local other = import(\"OtherSchema.pkl\")\n",
+            "amends #\"SecretRegistry.pkl\"#\n",
+            "extends \"\"\"SecretRegistry.pkl\"\"\"\n",
+            "import \"SecretRegistry.pkl\" as S\nnote = \"\\(import(\"OtherSchema.pkl\"))\"\n",
+        ] {
+            assert!(
+                candidate_class_prefixes(unsupported, Path::new("unsupported.pkl")).is_err(),
+                "expected refusal for: {unsupported:?}"
+            );
+        }
+        assert!(
+            find_top_level_scopes_span(
+                "scopes/* note */ {\n  [\"team\"] = new EnvRegistry {}\n}\n",
+                Path::new("comment.pkl"),
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Numeric and keyword scope names must be quoted in Nix exports.
+        assert_eq!(nix_attr_name("2026"), "\"2026\"");
+        assert_eq!(nix_attr_name("let"), "\"let\"");
+        assert_eq!(nix_attr_name("team-1"), "team-1");
+
+        // Inside a Git repo, lock files live under `.git/` without dirtying the working tree.
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let tracked = repo.join("registry.pkl");
+        fs::write(&tracked, "").unwrap();
+        let lock = registry_lock_path(&tracked).unwrap();
+        assert!(lock.starts_with(repo.join(".git").canonicalize().unwrap()));
+
+        // Multiple distinct schema modules imported: refuse cleanly without modifying,
+        // regardless of type annotations, initializers, or body locals.
+        let two_dir = dir.path().join("two-schemas");
+        fs::create_dir_all(&two_dir).unwrap();
+        fs::copy(&schema, two_dir.join("SecretRegistry.pkl")).unwrap();
+        fs::copy(&schema, two_dir.join("OtherSchema.pkl")).unwrap();
+        // Older schema version that defines `EnvRegistry` without `runnerFileEnv`,
+        // and an empty `class EnvRegistry {}` module.
+        fs::write(
+            two_dir.join("PreviousSchema.pkl"),
+            "class Source {\n  kind: String\n  name: String\n  relative: String? = null\n}\n\
+             class EncryptedSecret {\n  source: Source\n  env: Listing<String> = new {}\n}\n\
+             class PlainSecret {\n  source: String\n  value: String\n}\n\
+             class EnvRegistry {\n  encrypted: Mapping<String, EncryptedSecret> = new {}\n  plain: Mapping<String, PlainSecret> = new {}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("EmptyClassSchema.pkl"),
+            "class EnvRegistry {}\n",
+        )
+        .unwrap();
+        for (name, src) in [
+            (
+                "annotated.pkl",
+                "import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Registry.EnvRegistry> = new {\n  \
+                   [\"team\"] = new Registry.EnvRegistry {}\n\
+                 }\n",
+            ),
+            (
+                "ambiguous.pkl",
+                "import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes = new Mapping {}\n",
+            ),
+            (
+                "cr-line-comment.pkl",
+                "// comment\rimport \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "non-nested-comment-two-schemas.pkl",
+                "/* /* */ import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "previous-schema-version.pkl",
+                "import \"PreviousSchema.pkl\" as Previous\n\
+                 import \"SecretRegistry.pkl\" as Current\n\n\
+                 scopes: Mapping<String, Previous.EnvRegistry> = new {}\n",
+            ),
+            (
+                "empty-class-schema.pkl",
+                "import \"EmptyClassSchema.pkl\" as Empty\n\
+                 import \"SecretRegistry.pkl\" as Current\n\n\
+                 scopes: Mapping<String, Empty.EnvRegistry> = new {}\n",
+            ),
+        ] {
+            let reg = two_dir.join(name);
+            fs::write(&reg, src).unwrap();
+            let err = RunnerEnvAddArgs {
+                registry: reg.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/demo.age".to_string(),
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("team".to_string()),
+                instances: vec!["runnerA".to_string()],
+            }
+            .run()
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("ambiguous"),
+                "{name}: unexpected err: {err:#}"
+            );
+            assert_eq!(fs::read_to_string(&reg).unwrap(), src);
+        }
+
+        // Incompatible declared `scopes` type on a single-schema registry must also refuse.
+        let wrong_ty_reg = two_dir.join("wrong-value-type.pkl");
+        let wrong_ty_src = "import \"SecretRegistry.pkl\" as Current\n\n\
+                            scopes: Mapping<String, Current.Source> = new {}\n";
+        fs::write(&wrong_ty_reg, wrong_ty_src).unwrap();
+        let err = RunnerEnvAddArgs {
+            registry: wrong_ty_reg.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("incompatible"),
+            "wrong-value-type.pkl: unexpected err: {err:#}"
+        );
+        assert_eq!(fs::read_to_string(&wrong_ty_reg).unwrap(), wrong_ty_src);
+
+        // Inherited `scopes` type narrowing (e.g. parent declares `Mapping<String, Source>`)
+        // or missing schema classes in parent must refuse cleanly without modifying the child.
+        fs::write(
+            two_dir.join("ParentBadScopes.pkl"),
+            "amends \"SecretRegistry.pkl\"\nscopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentMissingClasses.pkl"),
+            "class EnvRegistry {}\nscopes: Mapping<String, EnvRegistry> = new {}\n",
+        )
+        .unwrap();
+        let local_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local class RunnerFileEnvTarget",
+        );
+        fs::write(two_dir.join("ParentLocalClass.pkl"), local_class_schema).unwrap();
+        let backtick_local_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local `marker` = \"ok\"\nlocal previous = `marker`local class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentBacktickLocalClass.pkl"),
+            backtick_local_class_schema,
+        )
+        .unwrap();
+        let backtick_abstract_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local `marker` = \"ok\"\nlocal previous = `marker`abstract class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentBacktickAbstractClass.pkl"),
+            backtick_abstract_class_schema,
+        )
+        .unwrap();
+        let interp_string_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local description = \"Schema: \\(\"class RunnerFileEnvTarget\")\"\nlocal class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentInterpStringClass.pkl"),
+            interp_string_class_schema,
+        )
+        .unwrap();
+        let raw_interp_string_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local description = #\"Schema: \\#(\"class RunnerFileEnvTarget\")\"#\nlocal class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentRawInterpStringClass.pkl"),
+            raw_interp_string_class_schema,
+        )
+        .unwrap();
+        let raw_escaped_quote_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local description = #\"a\\#\"# class RunnerFileEnvTarget \"#\nlocal class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentRawEscapedQuoteClass.pkl"),
+            raw_escaped_quote_class_schema,
+        )
+        .unwrap();
+        let backtick_fake_class_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local `class RunnerFileEnvTarget` = 1\nlocal class RunnerFileEnvTarget",
+        );
+        fs::write(
+            two_dir.join("ParentBacktickFakeClass.pkl"),
+            backtick_fake_class_schema,
+        )
+        .unwrap();
+        let open_base = format!(
+            "open module OpenBase\n{}",
+            fs::read_to_string(&schema).unwrap()
+        );
+        fs::write(two_dir.join("OpenBase.pkl"), open_base).unwrap();
+        fs::write(
+            two_dir.join("ParentBacktickBraceBeforeScopes.pkl"),
+            "extends \"OpenBase.pkl\"\nlocal `brace {` = 1\nscopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentQuotedScopes.pkl"),
+            "extends \"OpenBase.pkl\"\n`scopes`: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentAnnotatedBadScopes.pkl"),
+            "extends \"OpenBase.pkl\"\n@Deprecated {} scopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentInlineBadScopes.pkl"),
+            "extends \"OpenBase.pkl\"\nlocal x = 1 scopes: Mapping<String, Source> = new {}\n",
+        )
+        .unwrap();
+        fs::write(
+            two_dir.join("ParentEofExprScopes.pkl"),
+            "extends \"OpenBase.pkl\"\nlocal m: Mapping<String, Source> = new {}\nscopes: Mapping<String, Source> = m",
+        )
+        .unwrap();
+        // A preceding `$local` identifier must not be mistaken for a `local` modifier
+        // on the following public `class RunnerFileEnvTarget`.
+        let dollar_local_schema = fs::read_to_string(&schema).unwrap().replace(
+            "class RunnerFileEnvTarget",
+            "local $local = \"ok\"\nlocal marker = $local\nclass RunnerFileEnvTarget",
+        );
+        fs::write(two_dir.join("ParentDollarLocal.pkl"), dollar_local_schema).unwrap();
+        let dollar_child = two_dir.join("child-dollar-local.pkl");
+        fs::write(
+            &dollar_child,
+            "amends \"ParentDollarLocal.pkl\"\nscopes {\n  [\"team\"] = new EnvRegistry {}\n}\n",
+        )
+        .unwrap();
+        RunnerEnvAddArgs {
+            registry: dollar_child.clone(),
+            id: "demo-token".to_string(),
+            secret: "age/secrets/demo.age".to_string(),
+            env: "DEMO_TOKEN_FILE".to_string(),
+            scope: Some("team".to_string()),
+            instances: vec!["runnerA".to_string()],
+        }
+        .run()
+        .unwrap();
+        assert!(
+            load_registry(&dollar_child).unwrap().scopes["team"]
+                .encrypted
+                .contains_key("demo-token")
+        );
+        for (name, src) in [
+            (
+                "child-bad-inherited-scopes.pkl",
+                "amends \"ParentBadScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-missing-parent-classes.pkl",
+                "amends \"ParentMissingClasses.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-local-parent-class.pkl",
+                "amends \"ParentLocalClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-local-class.pkl",
+                "amends \"ParentBacktickLocalClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-abstract-class.pkl",
+                "amends \"ParentBacktickAbstractClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-interp-string-class.pkl",
+                "amends \"ParentInterpStringClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-raw-interp-string-class.pkl",
+                "amends \"ParentRawInterpStringClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-raw-escaped-quote-class.pkl",
+                "amends \"ParentRawEscapedQuoteClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-fake-class.pkl",
+                "amends \"ParentBacktickFakeClass.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-backtick-brace-before-scopes.pkl",
+                "amends \"ParentBacktickBraceBeforeScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-quoted-scopes.pkl",
+                "amends \"ParentQuotedScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-annotated-bad-scopes.pkl",
+                "amends \"ParentAnnotatedBadScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-inline-bad-scopes.pkl",
+                "amends \"ParentInlineBadScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+            (
+                "child-eof-expr-scopes.pkl",
+                "amends \"ParentEofExprScopes.pkl\"\nscopes = new Mapping {}\n",
+            ),
+        ] {
+            let reg = two_dir.join(name);
+            fs::write(&reg, src).unwrap();
+            let err = RunnerEnvAddArgs {
+                registry: reg.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/demo.age".to_string(),
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("team".to_string()),
+                instances: vec!["runnerA".to_string()],
+            }
+            .run()
+            .expect_err(name);
+            assert!(
+                format!("{err:#}").contains("`pkl server` rejected")
+                    || err.to_string().starts_with("evaluate "),
+                "{name}: unexpected err: {err:#}"
+            );
+            assert_eq!(fs::read_to_string(&reg).unwrap(), src);
+        }
+
+        // Unsupported Pkl syntax (local class/typealias, raw strings, backtick aliases,
+        // `import*`, interpolations, CR shebangs) must refuse without modifying the file.
+        for (name, src) in [
+            (
+                "local-class.pkl",
+                "import \"SecretRegistry.pkl\" as Current\n\
+                 class CustomScope {}\n\
+                 scopes: Mapping<String, CustomScope> = new {}\n",
+            ),
+            (
+                "alias-mapping.pkl",
+                "import \"SecretRegistry.pkl\" as Mapping\n\
+                 scopes = new {\n  [\"team\"] = new Mapping.EnvRegistry {}\n}\n",
+            ),
+            (
+                "alias-listing.pkl",
+                "import \"SecretRegistry.pkl\" as Listing\n\
+                 scopes = new {\n  [\"team\"] = new Listing.EnvRegistry {}\n}\n",
+            ),
+            (
+                "alias-string.pkl",
+                "import \"SecretRegistry.pkl\" as String\n\
+                 scopes = new {\n  [\"team\"] = new String.EnvRegistry {}\n}\n",
+            ),
+            (
+                "body-ambiguous.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as Other\n\n\
+                 typealias Scope = Registry.EnvRegistry\n\
+                 scopes: Mapping<String, Scope> = new {\n  \
+                   local unused = new Other.EnvRegistry {}\n\
+                 }\n",
+            ),
+            (
+                "rhs-mismatch.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as Other\n\n\
+                 typealias Scope = Registry.EnvRegistry\n\
+                 scopes: Mapping<String, Scope> = new Mapping<String, Other.EnvRegistry> {}\n",
+            ),
+            (
+                "raw-import.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import #\"OtherSchema.pkl\"# as Other\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "backtick-alias.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import \"OtherSchema.pkl\" as `Other`\n\n\
+                 scopes: Mapping<String, `Other`.EnvRegistry> = new {}\n",
+            ),
+            (
+                "glob-import.pkl",
+                "import \"SecretRegistry.pkl\" as Registry\n\
+                 import* \"Other*.pkl\" as Others\n\n\
+                 scopes: Mapping<String, Registry.EnvRegistry> = new {}\n",
+            ),
+            (
+                "adjacent-backtick.pkl",
+                "module `data`import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "interp-comment.pkl",
+                r#"amends "SecretRegistry.pkl"
+local note = "\(/* ) */ import("SecretRegistry.pkl").toString())"
+"#,
+            ),
+            (
+                "cr-shebang.pkl",
+                "#!/usr/bin/env pkl\rmodule `data`import \"OtherSchema.pkl\" as Other\n\
+                 import \"SecretRegistry.pkl\" as Registry\n\n\
+                 scopes: Mapping<String, Other.EnvRegistry> = new {}\n",
+            ),
+            (
+                "non-nested-block-comment.pkl",
+                r#"/* /* */ import "OtherSchema.pkl" as Other
+import "SecretRegistry.pkl" as Registry
+local note = "\(import("OtherSchema.pkl"))"
+scopes: Mapping<String, Other.EnvRegistry> = new {}
+"#,
+            ),
+        ] {
+            let reg = two_dir.join(name);
+            fs::write(&reg, src).unwrap();
+            let err = RunnerEnvAddArgs {
+                registry: reg.clone(),
+                id: "demo-token".to_string(),
+                secret: "age/secrets/demo.age".to_string(),
+                env: "DEMO_TOKEN_FILE".to_string(),
+                scope: Some("team".to_string()),
+                instances: vec!["runnerA".to_string()],
+            }
+            .run()
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported"),
+                "{name}: unexpected err: {err:#}"
+            );
+            assert_eq!(fs::read_to_string(&reg).unwrap(), src);
+        }
     }
 
     #[test]

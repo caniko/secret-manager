@@ -40,6 +40,7 @@ mod sync_kubernetes;
 pub mod sync_state;
 pub mod sync_targets;
 pub mod target;
+pub mod token_import;
 pub mod verify;
 
 /// age decryption and identity resolution live in the shared engine core;

@@ -288,7 +288,7 @@ pub fn rauthy_env(args: &RauthyEnvArgs) -> Result<()> {
         ["edit", "-i", env_path.to_str().unwrap(), secret_path],
     )?;
 
-    exec::run("git", ["add", secret_path])?;
+    exec::run("git", ["--literal-pathspecs", "add", "--", secret_path])?;
 
     if args.no_rekey {
         eprintln!();

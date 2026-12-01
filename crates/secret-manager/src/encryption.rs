@@ -93,7 +93,7 @@ pub(crate) fn require_missing(path: &Path) -> Result<()> {
     ensure!(
         path.symlink_metadata()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-        "encrypted source already exists or cannot be inspected; use --rbw-rotate for explicit rotation"
+        "encrypted source already exists or cannot be inspected; use explicit rotation to replace it"
     );
     Ok(())
 }

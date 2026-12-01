@@ -8,7 +8,7 @@ use crate::io::{default_slug, validate_ident, validate_slug, validate_unit_name}
 use crate::plan::{
     AddPlan, CommonSourceArgs, ForgejoGpgKeyPairPlan, ForgejoSshKeyPlan, SourceKind,
     build_forgejo_gpg_key_pair_plan, build_forgejo_ssh_plan, run_forgejo_gpg_key_pair_plan,
-    run_forgejo_ssh_key_plan, run_plan,
+    run_forgejo_ssh_key_plan_with_env, run_plan,
 };
 use crate::registry;
 use crate::render::{
@@ -503,10 +503,10 @@ impl ForgejoCmd {
     /// Embedding applications provide their own direct-encryption policy.
     pub fn run_with_env(self, env: &dyn StoreEnv) -> Result<()> {
         match self {
-            ForgejoCmd::Ssh(args) => args.run(),
+            ForgejoCmd::Ssh(args) => args.run_with_env(env),
             ForgejoCmd::GpgKeyPair(args) => args.run(),
-            ForgejoCmd::Password(args) => args.run(),
-            ForgejoCmd::Text(args) => args.run(),
+            ForgejoCmd::Password(args) => args.run_with_env(env),
+            ForgejoCmd::Text(args) => args.run_with_env(env),
             ForgejoCmd::File(args) => args.run_with_env(env),
             ForgejoCmd::RunnerEnv(args) => args.run(),
         }
@@ -883,13 +883,18 @@ impl NixosFileArgs {
 
 impl ForgejoSshArgs {
     pub fn run(self) -> Result<()> {
+        self.run_with_env(&LocalEnv)
+    }
+
+    pub fn run_with_env(self, env: &dyn StoreEnv) -> Result<()> {
         let plan = self.build_plan()?;
-        run_forgejo_ssh_key_plan(
+        run_forgejo_ssh_key_plan_with_env(
             &plan,
             self.exec.no_stage,
             self.exec.no_rekey,
             self.exec.category,
             self.exec.expires.as_deref(),
+            env,
         )
     }
 
@@ -931,13 +936,15 @@ impl ForgejoGpgKeyPairArgs {
 
 impl ForgejoPasswordArgs {
     pub fn run(self) -> Result<()> {
+        self.run_with_env(&LocalEnv)
+    }
+
+    pub fn run_with_env(self, env: &dyn StoreEnv) -> Result<()> {
         let plan = self.build_plan()?;
-        // Forgejo targets never resolve host secret paths; the
-        // environment default applies.
         run_plan(
             &common_generate_password(self.length, &self.exec)?,
             plan,
-            &LocalEnv,
+            env,
         )
     }
 
@@ -958,13 +965,15 @@ impl ForgejoPasswordArgs {
 
 impl ForgejoTextArgs {
     pub fn run(self) -> Result<()> {
+        self.run_with_env(&LocalEnv)
+    }
+
+    pub fn run_with_env(self, env: &dyn StoreEnv) -> Result<()> {
         let plan = self.build_plan()?;
-        // Forgejo targets never resolve host secret paths; the
-        // environment default applies.
         run_plan(
             &common_plaintext(self.from_file.clone(), &self.exec),
             plan,
-            &LocalEnv,
+            env,
         )
     }
 

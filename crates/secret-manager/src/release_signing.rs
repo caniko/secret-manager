@@ -32,8 +32,55 @@ pub const PASSPHRASE_LEN: usize = 64;
 /// where a restore that fails leaves the previous bytes.
 pub const BACKUP_SUFFIX: &str = ".release-signing-backup";
 
-/// Default operator follow-up guidance for onboarding reports.
+/// Generic operator follow-up guidance for onboarding reports.
+pub const DEFAULT_PENDING_ACTION: &str = "Commit each printed public key as keys/minisign.pub in its repository. When every pending secret change is finished, run your store's rekey workflow to distribute the new sources.";
+
+/// Legacy `canix`-specific operator follow-up guidance kept for backwards
+/// compatibility with existing embedders; new callers should supply
+/// [`CliGuidance`].
 pub const PENDING_ACTION: &str = "Commit each printed public key as keys/minisign.pub in its repository. When every pending secret change is finished, queue `ops_request_standard kind=rekey` (or run `canix secret rekey` at a terminal) and approve it: the rekey needs one FIDO2 touch.";
+
+/// Consumer-specific CLI commands and operator follow-up guidance embedded in
+/// onboarding reports and recovery hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliGuidance {
+    /// Optional command prefix for release-signing onboarding (e.g.
+    /// `"canix secret release-signing onboard"`). When `None`, recovery hints
+    /// use command-free prose rather than referencing a nonexistent subcommand.
+    pub onboard_command: Option<String>,
+    /// Optional command prefix for syncing secrets (e.g. `"secret-manager sync"`).
+    /// When `None`, keep-action notes use command-free prose.
+    pub sync_command: Option<String>,
+    /// Operator follow-up text placed in [`OnboardReport::pending_operator_action`].
+    pub pending_action: String,
+}
+
+impl CliGuidance {
+    /// Generic standalone guidance without consumer-specific command names.
+    pub fn generic() -> Self {
+        Self {
+            onboard_command: None,
+            sync_command: Some("secret-manager sync".to_string()),
+            pending_action: DEFAULT_PENDING_ACTION.to_string(),
+        }
+    }
+
+    /// Legacy `canix` CLI guidance retained for backwards-compatible callers of
+    /// the unparameterized entry points.
+    pub fn legacy_canix() -> Self {
+        Self {
+            onboard_command: Some("canix secret release-signing onboard".to_string()),
+            sync_command: Some("canix secret sync".to_string()),
+            pending_action: PENDING_ACTION.to_string(),
+        }
+    }
+}
+
+impl Default for CliGuidance {
+    fn default() -> Self {
+        Self::generic()
+    }
+}
 
 /// One release-signing registry project.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -134,6 +181,25 @@ pub fn plan(
     rotate: bool,
     exists: impl Fn(&Path) -> bool,
 ) -> PlanOutcome {
+    plan_with_guidance(
+        registry,
+        repos,
+        all,
+        rotate,
+        exists,
+        &CliGuidance::legacy_canix(),
+    )
+}
+
+/// [`plan`] parameterized over consumer-specific [`CliGuidance`].
+pub fn plan_with_guidance(
+    registry: &[ReleaseProject],
+    repos: &[String],
+    all: bool,
+    rotate: bool,
+    exists: impl Fn(&Path) -> bool,
+    guidance: &CliGuidance,
+) -> PlanOutcome {
     let mut rejected = Vec::new();
     let selected: Vec<&ReleaseProject> = if all {
         registry
@@ -153,16 +219,17 @@ pub fn plan(
                     .map(|project| project.repo.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                rejected.push(RepoReport::failed(
+                rejected.push(RepoReport::failed_with_guidance(
                     None,
                     repo,
                     "refused",
                     &anyhow!("{repo} is not in the release project registry (known: {known})"),
+                    guidance,
                 ));
                 continue;
             };
             if !project.generate_key {
-                rejected.push(RepoReport::failed(
+                rejected.push(RepoReport::failed_with_guidance(
                     Some(project),
                     &project.repo,
                     "refused",
@@ -170,6 +237,7 @@ pub fn plan(
                         "{} imports its minisign pair (generateKey = false); not minted here. Add a generateKey project to the registry first",
                         project.repo
                     ),
+                    guidance,
                 ));
                 continue;
             }
@@ -183,11 +251,12 @@ pub fn plan(
     for project in selected {
         match plan_project(project, rotate, &exists) {
             Ok(project) => planned.push(project),
-            Err(error) => rejected.push(RepoReport::failed(
+            Err(error) => rejected.push(RepoReport::failed_with_guidance(
                 Some(project),
                 &project.repo,
                 "refused",
                 &error,
+                guidance,
             )),
         }
     }
@@ -363,6 +432,11 @@ impl OnboardReport {
 
     /// One-line summary of failed and delivery-incomplete repositories.
     pub fn failure_summary(&self) -> String {
+        self.failure_summary_with_guidance(&CliGuidance::legacy_canix())
+    }
+
+    /// [`Self::failure_summary`] parameterized over consumer-specific [`CliGuidance`].
+    pub fn failure_summary_with_guidance(&self, guidance: &CliGuidance) -> String {
         let mut parts = Vec::new();
         let failed: Vec<&RepoReport> = self
             .repos
@@ -390,13 +464,18 @@ impl OnboardReport {
             .filter(|repo| repo.status == RepoStatus::DeliveryIncomplete)
             .collect();
         if !incomplete.is_empty() {
+            let repos = incomplete
+                .iter()
+                .map(|repo| repo.repo.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let retry = match guidance.onboard_command.as_deref() {
+                Some(cmd) => format!("rerun `{cmd} --repo <repo> --rotate` for each"),
+                None => "rerun release-signing onboarding in rotate mode for each repository"
+                    .to_string(),
+            };
             parts.push(format!(
-                "release-signing delivery is incomplete for {}: the new pair is installed and staged. Commit the paths named in each entry (or unstage them with `git restore --staged`), then rerun `canix secret release-signing onboard --repo <repo> --rotate` for each (a fresh pair, both secrets delivered again, no key touch), then rekey",
-                incomplete
-                    .iter()
-                    .map(|repo| repo.repo.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "release-signing delivery is incomplete for {repos}: the new pair is installed and staged. Commit the paths named in each entry (or unstage them with `git restore --staged`), then {retry} (a fresh pair, both secrets delivered again, no key touch), then rekey"
             ));
         }
         parts.join(". ")
@@ -448,6 +527,17 @@ impl RepoReport {
         action: &'static str,
         error: &anyhow::Error,
     ) -> Self {
+        Self::failed_with_guidance(project, repo, action, error, &CliGuidance::legacy_canix())
+    }
+
+    /// [`Self::failed`] parameterized over consumer-specific [`CliGuidance`].
+    pub fn failed_with_guidance(
+        project: Option<&ReleaseProject>,
+        repo: &str,
+        action: &'static str,
+        error: &anyhow::Error,
+        guidance: &CliGuidance,
+    ) -> Self {
         Self {
             repo: repo.to_string(),
             status: RepoStatus::Failed,
@@ -458,16 +548,24 @@ impl RepoReport {
             rekey_pending: true,
             note: None,
             error: Some(format!("{error:#}")),
-            recovery: Some(recovery(repo, action)),
+            recovery: Some(recovery(repo, action, guidance)),
         }
     }
 }
 
-fn recovery(repo: &str, action: &'static str) -> String {
-    let rotate = if action == "rotate" { " --rotate" } else { "" };
-    format!(
-        "Fix the cause named above and rerun `canix secret release-signing onboard --repo {repo}{rotate}`"
-    )
+fn recovery(repo: &str, action: &'static str, guidance: &CliGuidance) -> String {
+    match guidance.onboard_command.as_deref() {
+        Some(cmd) => {
+            let rotate = if action == "rotate" { " --rotate" } else { "" };
+            format!("Fix the cause named above and rerun `{cmd} --repo {repo}{rotate}`")
+        }
+        None if action == "rotate" => {
+            format!("Fix the cause named above and rerun release-signing rotation for {repo}")
+        }
+        None => {
+            format!("Fix the cause named above and rerun release-signing onboarding for {repo}")
+        }
+    }
 }
 
 /// Store-relative paths of one repository's minisign files.
@@ -518,6 +616,27 @@ pub fn repository_report(
     delivered: Delivered,
     extra: Option<&str>,
 ) -> RepoReport {
+    repository_report_with_guidance(
+        root,
+        project,
+        action,
+        installed_public_key,
+        delivered,
+        extra,
+        &CliGuidance::legacy_canix(),
+    )
+}
+
+/// [`repository_report`] parameterized over consumer-specific [`CliGuidance`].
+pub fn repository_report_with_guidance(
+    root: &Path,
+    project: &ReleaseProject,
+    action: &'static str,
+    installed_public_key: Option<&str>,
+    delivered: Delivered,
+    extra: Option<&str>,
+    guidance: &CliGuidance,
+) -> RepoReport {
     let public_key = installed_public_key.map(str::to_string).or_else(|| {
         std::fs::read_to_string(root.join(project.public_key_path()))
             .ok()
@@ -534,10 +653,14 @@ pub fn repository_report(
         );
     }
     if action == "keep" && extra.is_none() {
-        notes.push(
-            "sources kept; deliver them with `canix secret sync --target ...` if the forge secrets are missing"
-                .to_string(),
-        );
+        match guidance.sync_command.as_deref() {
+            Some(cmd) => notes.push(format!(
+                "sources kept; deliver them with `{cmd} --target ...` if the forge secrets are missing"
+            )),
+            None => notes.push(
+                "sources kept; run secret sync if the forge secrets are missing".to_string(),
+            ),
+        }
     }
     let (status, error, recovery) = match delivered.failure {
         None => (RepoStatus::Ok, None, None),
@@ -546,11 +669,17 @@ pub fn repository_report(
             Some(format!("{failure:#}")),
             Some({
                 let paths = RepoPaths::of(project);
+                let retry = match guidance.onboard_command.as_deref() {
+                    Some(cmd) => format!("rerun `{cmd} --repo {} --rotate`", project.repo),
+                    None => format!(
+                        "rerun release-signing onboarding in rotate mode for {}",
+                        project.repo
+                    ),
+                };
                 format!(
-                    "The new pair is installed and staged. Commit {} (or unstage it with `git restore --staged {}`), then rerun `canix secret release-signing onboard --repo {} --rotate`: it mints a fresh pair and delivers both again (no key touch), then rekey",
+                    "The new pair is installed and staged. Commit {} (or unstage it with `git restore --staged {}`), then {retry}: it mints a fresh pair and delivers both again (no key touch), then rekey",
                     paths.listed(),
                     paths.shell_words(),
-                    project.repo
                 )
             }),
         ),
@@ -584,7 +713,17 @@ pub fn failed_report(
     action: &'static str,
     error: &anyhow::Error,
 ) -> RepoReport {
-    RepoReport::failed(Some(project), &project.repo, action, error)
+    failed_report_with_guidance(project, action, error, &CliGuidance::legacy_canix())
+}
+
+/// [`failed_report`] parameterized over consumer-specific [`CliGuidance`].
+pub fn failed_report_with_guidance(
+    project: &ReleaseProject,
+    action: &'static str,
+    error: &anyhow::Error,
+    guidance: &CliGuidance,
+) -> RepoReport {
+    RepoReport::failed_with_guidance(Some(project), &project.repo, action, error, guidance)
 }
 
 /// Build the synthetic [`Delivered`] list for a dry run.
@@ -611,14 +750,45 @@ pub fn onboard_all(
     public_key_out: Option<&Path>,
     forge: &impl Forge,
 ) -> Vec<RepoReport> {
+    onboard_all_with_guidance(
+        root,
+        planned,
+        encryptor,
+        public_key_out,
+        forge,
+        &CliGuidance::legacy_canix(),
+    )
+}
+
+/// [`onboard_all`] parameterized over consumer-specific [`CliGuidance`].
+pub fn onboard_all_with_guidance(
+    root: &Path,
+    planned: &[PlannedProject],
+    encryptor: Option<&StreamEncryptor>,
+    public_key_out: Option<&Path>,
+    forge: &impl Forge,
+    guidance: &CliGuidance,
+) -> Vec<RepoReport> {
     planned
         .iter()
-        .map(
-            |planned| match onboard_one(root, planned, encryptor, public_key_out, forge) {
+        .map(|planned| {
+            match onboard_one_with_guidance(
+                root,
+                planned,
+                encryptor,
+                public_key_out,
+                forge,
+                guidance,
+            ) {
                 Ok(report) => report,
-                Err(error) => failed_report(&planned.project, planned.action(), &error),
-            },
-        )
+                Err(error) => failed_report_with_guidance(
+                    &planned.project,
+                    planned.action(),
+                    &error,
+                    guidance,
+                ),
+            }
+        })
         .collect()
 }
 
@@ -630,12 +800,31 @@ pub fn onboard_one(
     public_key_out: Option<&Path>,
     forge: &impl Forge,
 ) -> Result<RepoReport> {
+    onboard_one_with_guidance(
+        root,
+        planned,
+        encryptor,
+        public_key_out,
+        forge,
+        &CliGuidance::legacy_canix(),
+    )
+}
+
+/// [`onboard_one`] parameterized over consumer-specific [`CliGuidance`].
+pub fn onboard_one_with_guidance(
+    root: &Path,
+    planned: &PlannedProject,
+    encryptor: Option<&StreamEncryptor>,
+    public_key_out: Option<&Path>,
+    forge: &impl Forge,
+    guidance: &CliGuidance,
+) -> Result<RepoReport> {
     // Recheck under the run's lock: the plan made outside it may be stale.
     let current = plan_project(&planned.project, planned.rotate, |path| {
         root.join(path).exists()
     })?;
     if !current.writes() {
-        return Ok(repository_report(
+        return Ok(repository_report_with_guidance(
             root,
             &planned.project,
             current.action(),
@@ -644,18 +833,20 @@ pub fn onboard_one(
             Some(
                 "another onboarding installed the pair before this run took the store lock; it is kept and this run delivered nothing",
             ),
+            guidance,
         ));
     }
     let encryptor = encryptor.context("a write plan without its encryptor")?;
     let minted = install_project(root, &current, encryptor, public_key_out)?;
     let delivered = deliver(root, &planned.project, &minted, forge);
-    Ok(repository_report(
+    Ok(repository_report_with_guidance(
         root,
         &planned.project,
         current.action(),
         Some(minted.public_key.trim_end()),
         delivered,
         None,
+        guidance,
     ))
 }
 
@@ -745,10 +936,13 @@ pub fn refuse_staged(root: &Path, paths: &[&Path]) -> Result<()> {
         return Ok(());
     }
     let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--cached", "--name-only", "--"]);
+    command.arg("-C").arg(root).args([
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--name-only",
+        "--",
+    ]);
     for path in paths {
         command.arg(path);
     }
@@ -982,7 +1176,10 @@ fn write_source(encryptor: &StreamEncryptor, path: &Path, plaintext: &[u8]) -> R
 /// `git add` only the sources this run wrote.
 pub fn stage_sources(root: &Path, paths: &[&Path]) -> Result<()> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["add", "--"]);
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--literal-pathspecs", "add", "--"]);
     for path in paths {
         command.arg(path);
     }
@@ -1002,7 +1199,10 @@ pub fn unstage(root: &Path, paths: &[&Path]) -> Result<()> {
         return Ok(());
     }
     let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["reset", "--quiet", "--"]);
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--literal-pathspecs", "reset", "--quiet", "--"]);
     for path in paths {
         command.arg(path);
     }
@@ -1580,6 +1780,36 @@ mod tests {
     }
 
     #[test]
+    fn install_local_refuses_pre_staged_magic_pathspec_filename() {
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        assert!(git(root, &["init", "-q"]).status.success());
+        let target = root.join(":(top)key.age");
+        std::fs::write(&target, b"existing staged").unwrap();
+        assert!(
+            git(root, &["--literal-pathspecs", "add", "--", ":(top)key.age"])
+                .status
+                .success()
+        );
+        let writes = [LocalWrite::plain(&target, b"replacement")];
+        let staged = [Path::new(":(top)key.age")];
+
+        let err = install_local(root, &writes, &staged, |write| {
+            std::fs::write(&write.path, b"replacement")?;
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("already has staged changes"),
+            "{err:#}"
+        );
+        let index_bytes = git(root, &["show", "::(top)key.age"]).stdout;
+        assert_eq!(index_bytes, b"existing staged");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing staged");
+    }
+
+    #[test]
     fn the_report_names_the_public_key_this_run_installed() {
         let root = tempfile::tempdir().unwrap();
         let project = project("caniko/fresh", true);
@@ -2025,6 +2255,127 @@ mod tests {
                 .unwrap()
                 .status
                 .success()
+        );
+    }
+
+    #[test]
+    fn cli_guidance_defaults_generic_and_supports_custom_embedders() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project("caniko/demo", true);
+
+        let generic = CliGuidance::generic();
+        assert_eq!(generic.onboard_command, None);
+        assert_eq!(generic.sync_command.as_deref(), Some("secret-manager sync"));
+        assert!(!generic.pending_action.contains("canix"));
+
+        let generic_failed = RepoReport::failed_with_guidance(
+            Some(&project),
+            "caniko/demo",
+            "create",
+            &anyhow!("boom"),
+            &generic,
+        );
+        let generic_recovery = generic_failed.recovery.as_deref().unwrap();
+        assert!(!generic_recovery.contains("secret-manager release-signing"));
+        assert!(!generic_recovery.contains("canix"));
+        assert!(generic_recovery.contains("release-signing onboarding for caniko/demo"));
+
+        // Existing unparameterized entry points preserve legacy Canix commands
+        // until embedders switch to `*_with_guidance`.
+        let keep_legacy = repository_report(
+            root.path(),
+            &project,
+            "keep",
+            None,
+            Delivered::default(),
+            None,
+        );
+        assert!(
+            keep_legacy
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("canix secret sync")
+        );
+
+        let keep_generic = repository_report_with_guidance(
+            root.path(),
+            &project,
+            "keep",
+            None,
+            Delivered::default(),
+            None,
+            &generic,
+        );
+        assert!(
+            keep_generic
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("secret-manager sync")
+        );
+        assert!(!keep_generic.note.as_deref().unwrap().contains("canix"));
+
+        let custom = CliGuidance {
+            onboard_command: Some("fleet-cli release onboard".to_string()),
+            sync_command: Some("fleet-cli sync".to_string()),
+            pending_action: "Run fleet-cli rekey.".to_string(),
+        };
+        let keep_custom = repository_report_with_guidance(
+            root.path(),
+            &project,
+            "keep",
+            None,
+            Delivered::default(),
+            None,
+            &custom,
+        );
+        assert!(
+            keep_custom
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("fleet-cli sync")
+        );
+
+        let failed = failed_report_with_guidance(&project, "rotate", &anyhow!("boom"), &custom);
+        assert!(
+            failed
+                .recovery
+                .as_deref()
+                .unwrap()
+                .contains("fleet-cli release onboard --repo caniko/demo --rotate")
+        );
+
+        let incomplete = repository_report_with_guidance(
+            root.path(),
+            &project,
+            "create",
+            None,
+            Delivered {
+                uploaded: vec!["MINISIGN_PASSWORD".to_string()],
+                failure: Some(anyhow!("upload failed")),
+            },
+            None,
+            &custom,
+        );
+        assert!(
+            incomplete
+                .recovery
+                .as_deref()
+                .unwrap()
+                .contains("fleet-cli release onboard --repo caniko/demo --rotate")
+        );
+        let report = OnboardReport {
+            dry_run: false,
+            skipped: Vec::new(),
+            repos: vec![incomplete],
+            pending_operator_action: custom.pending_action.clone(),
+        };
+        assert!(
+            report
+                .failure_summary_with_guidance(&custom)
+                .contains("fleet-cli release onboard --repo <repo> --rotate")
         );
     }
 }

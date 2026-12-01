@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use secret_manager::env::LocalEnv;
 use secret_manager::{
     add, claude_token, github_app, gpg, guide, legacy, meta, push, registry, rotate, sync,
+    token_import,
 };
 
 #[derive(Parser)]
@@ -94,6 +95,11 @@ enum Command {
     /// Print how to replace one credential by hand and open its provider
     /// pages; without a key, list the catalogue.
     Guide(guide::GuideArgs),
+
+    /// Encrypt a secret token from stdin directly into an agenix `.age` source
+    /// via `lib.mkAgenixStreamEncryptor` (no plaintext in argv, disk, or logs).
+    #[command(name = "import-token", arg_required_else_help = true)]
+    ImportToken(token_import::ImportTokenArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -118,6 +124,7 @@ fn main() -> anyhow::Result<()> {
         Command::GerritCookies(args) => legacy::gerrit_cookies(&args),
         Command::Rotate(args) => args.run(),
         Command::Guide(args) => args.run(),
+        Command::ImportToken(args) => args.run(),
     }
 }
 
@@ -209,5 +216,30 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn import_token_cli_parses_stdin_only_flags() {
+        let cli = Cli::try_parse_from([
+            "secret-manager",
+            "import-token",
+            "--out",
+            "age/secrets/app/token.age",
+            "--rotate",
+            "--raw",
+            "--no-rekey",
+            "--expires",
+            "never",
+        ])
+        .unwrap();
+        let Command::ImportToken(args) = cli.command else {
+            panic!("expected import-token");
+        };
+        assert_eq!(
+            args.out,
+            std::path::PathBuf::from("age/secrets/app/token.age")
+        );
+        assert!(args.rotate && args.raw && args.no_rekey);
+        assert_eq!(args.expires.as_deref(), Some("never"));
     }
 }
