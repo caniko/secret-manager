@@ -490,10 +490,10 @@
     && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" (lib.removePrefix "/run/secret-manager/" dir) != null;
 
   # Normalize a `..`-free absolute path by collapsing `//` and `.` segments and
-  # folding the standard NixOS `/var/run` -> `/run` symlink alias. Returns
-  # `null` for non-absolute paths or any path containing a `..` segment so
-  # callers fail closed instead of emulating kernel `..`-across-symlink
-  # traversal.
+  # folding the standard NixOS `/var/run` -> `/run` and `/var/lock` -> `/run/lock`
+  # symlink aliases. Returns `null` for non-absolute paths or any path
+  # containing a `..` segment so callers fail closed instead of emulating
+  # kernel `..`-across-symlink traversal.
   normalizeRuntimeAbsPath = p: let
     raw = toString p;
     rawSegs = lib.splitString "/" raw;
@@ -506,6 +506,10 @@
     then "/run"
     else if lib.hasPrefix "/var/run/" collapsed
     then "/run/" + lib.removePrefix "/var/run/" collapsed
+    else if collapsed == "/var/lock"
+    then "/run/lock"
+    else if lib.hasPrefix "/var/lock/" collapsed
+    then "/run/lock/" + lib.removePrefix "/var/lock/" collapsed
     else collapsed;
 
   # Default agenix generation paths: `symlink = false` must never write into

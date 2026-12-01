@@ -664,7 +664,15 @@ nix-manager-core.lib.mkManagerOutputs {
               source = "age/secrets/bad.age";
             }).module {
               config.age.secretsMountPoint = "/run/secret-manager/nexus/token/sub";
-            }).age.secrets.bad-path-descendant-mount.path).success;
+            }).age.secrets.bad-path-descendant-mount.path).success
+        && !(builtins.tryEval
+          ((secretLib.mkRuntimeSecretFile {
+              name = "bad-var-lock-alias-mount";
+              path = "/run/lock/private/token";
+              source = "age/secrets/bad.age";
+            }).module {
+              config.age.secretsMountPoint = "/var/lock/private/token.tmp/sub";
+            }).age.secrets.bad-var-lock-alias-mount.path).success;
       varRunAgenixAliasBlocked =
         !(builtins.tryEval (secretLib.mkRuntimeSecretFile {
           name = "bad-var-run-agenix";
@@ -904,6 +912,10 @@ nix-manager-core.lib.mkManagerOutputs {
           otherPath = "/run/secret-manager/nexus/token";
           otherIsHelper = false;
           otherSymlink = true;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/run/lock/private/token";
+          otherPath = "/var/lock/private/token.tmp";
         }))
         && (builtins.all (a: a.assertion) (collisionAssertions {
           otherPath = "/run/secret-manager/nexus/other";
