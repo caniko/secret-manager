@@ -639,6 +639,22 @@
       guardMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` is unsafe with age.secretsDir (`${rawSecretsDir}`) / age.secretsMountPoint (`${rawSecretsMountPoint}`): configured agenix roots must be absolute paths without `..`, and `path` must not be inside them (agenix swaps generations and deletes `symlink = false` files written there); use `/run/secret-manager/<service>/<file>` with `manageDir = true` or a caller-managed root-owned runtime directory";
       installAsService = (config.systemd.sysusers.enable or false) || (config.services.userborn.enable or false);
       secretEnabled = (config.age.enable or true) && (config.age.secrets.${secretName}.enable or true);
+      otherEnabledSecrets = lib.filterAttrs (
+        otherName: other:
+          otherName != secretName && (other.enable or true)
+      ) (config.age.secrets or {});
+      collidingSecrets = builtins.attrNames (lib.filterAttrs (
+          otherName: other: let
+            otherRawPath = other.path or "${rawSecretsDir}/${otherName}";
+            otherNorm = normalizeRuntimeAbsPath (toString otherRawPath);
+          in
+            otherNorm
+            != null
+            && (otherNorm == normPathStr || otherNorm == "${normPathStr}.tmp" || "${otherNorm}.tmp" == normPathStr)
+        )
+        otherEnabledSecrets);
+      noPathCollision = collidingSecrets == [];
+      collisionMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` or its temporary path `${pathStr}.tmp` collides with enabled agenix secret(s): ${lib.concatStringsSep ", " collidingSecrets}";
       preflightName = "secret-manager-preflight-${secretName}";
       # Activation dependencies only order snippets; abort the script to stop installation.
       preflight =
@@ -679,6 +695,10 @@
         {
           assertion = safeFromAgenix;
           message = guardMsg;
+        }
+        {
+          assertion = !secretEnabled || noPathCollision;
+          message = collisionMsg;
         }
       ];
       age.secrets.${secretName} =

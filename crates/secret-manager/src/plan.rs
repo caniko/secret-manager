@@ -1298,7 +1298,7 @@ mod tests {
             source_only_paths: Vec::new(),
         };
 
-        for binding in ["secrets", "let", "bad binding"] {
+        for binding in ["secrets", "__curPos", "let", "bad binding"] {
             let err = run_plan_in(
                 root,
                 &CommonSourceArgs::default(),

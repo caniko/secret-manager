@@ -68,6 +68,9 @@ impl RenderLayout {
         ) {
             anyhow::bail!("lib_binding {binding:?} is a reserved Nix keyword");
         }
+        if binding == "__curPos" {
+            anyhow::bail!("lib_binding {binding:?} is a Nix built-in special identifier");
+        }
         if binding == "secrets" {
             anyhow::bail!("lib_binding {binding:?} conflicts with the generated module argument");
         }
@@ -554,6 +557,7 @@ mod tests {
         });
         for (binding, reason) in [
             ("secrets", "generated module argument"),
+            ("__curPos", "built-in special identifier"),
             ("let", "reserved Nix keyword"),
             ("bad binding", "must be a Nix identifier"),
             ("9lib", "must be a Nix identifier"),
