@@ -645,16 +645,19 @@
       ) (config.age.secrets or {});
       collidingSecrets = builtins.attrNames (lib.filterAttrs (
           otherName: other: let
-            otherRawPath = other.path or "${rawSecretsDir}/${otherName}";
+            otherSymlink = other.symlink or true;
+            otherRawPath = other.path or "${rawSecretsDir}/${other.name or otherName}";
             otherNorm = normalizeRuntimeAbsPath (toString otherRawPath);
           in
             otherNorm
-            != null
-            && (otherNorm == normPathStr || otherNorm == "${normPathStr}.tmp" || "${otherNorm}.tmp" == normPathStr)
+            == null
+            || otherNorm == normPathStr
+            || otherNorm == "${normPathStr}.tmp"
+            || (!otherSymlink && "${otherNorm}.tmp" == normPathStr)
         )
         otherEnabledSecrets);
       noPathCollision = collidingSecrets == [];
-      collisionMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` or its temporary path `${pathStr}.tmp` collides with enabled agenix secret(s): ${lib.concatStringsSep ", " collidingSecrets}";
+      collisionMsg = "secret-manager.lib.mkRuntimeSecretFile (${name}): path `${pathStr}` or its temporary path `${pathStr}.tmp` collides with enabled agenix secret(s) (or cannot be verified disjoint from non-absolute/`..` paths): ${lib.concatStringsSep ", " collidingSecrets}";
       preflightName = "secret-manager-preflight-${secretName}";
       # Activation dependencies only order snippets; abort the script to stop installation.
       preflight =

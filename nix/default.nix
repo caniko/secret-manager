@@ -745,7 +745,10 @@ nix-manager-core.lib.mkManagerOutputs {
       runtimeRootOnlyManagedDirEval = runtimeRootOnlyManagedDir.module {config = {};};
       evalTmpCollision = {
         otherPath,
+        helperPath ? "/run/secret-manager/nexus/token",
         otherEnable ? true,
+        otherIsHelper ? true,
+        otherSymlink ? true,
       }: let
         secretA = secretLib.mkRuntimeSecretFile {
           name = "collision-a";
@@ -754,47 +757,53 @@ nix-manager-core.lib.mkManagerOutputs {
         };
         secretB = secretLib.mkRuntimeSecretFile {
           name = "collision-b";
-          path = "/run/secret-manager/nexus/token";
+          path = helperPath;
           source = "age/secrets/b.age";
         };
       in
         (lib.evalModules {
-          modules = [
-            secretA.module
-            secretB.module
-            ({lib, ...}: {
-              options = {
-                assertions = lib.mkOption {
-                  type = lib.types.listOf lib.types.anything;
-                  default = [];
-                };
-                system.activationScripts = lib.mkOption {
-                  type = lib.types.attrsOf lib.types.anything;
-                  default = {};
-                };
-                systemd = lib.mkOption {
-                  type = lib.types.attrsOf lib.types.anything;
-                  default = {};
-                };
-                age = {
-                  enable = lib.mkOption {
-                    type = lib.types.bool;
-                    default = true;
+          modules =
+            lib.optional otherIsHelper secretA.module
+            ++ [
+              secretB.module
+              ({lib, ...}: {
+                options = {
+                  assertions = lib.mkOption {
+                    type = lib.types.listOf lib.types.anything;
+                    default = [];
                   };
-                  secrets = lib.mkOption {
-                    type = lib.types.attrsOf (lib.types.submodule {
-                      freeformType = lib.types.attrsOf lib.types.anything;
-                      options.enable = lib.mkOption {
-                        type = lib.types.bool;
-                        default = true;
-                      };
-                    });
+                  system.activationScripts = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = {};
+                  };
+                  systemd = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = {};
+                  };
+                  age = {
+                    enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = true;
+                    };
+                    secrets = lib.mkOption {
+                      type = lib.types.attrsOf (lib.types.submodule {
+                        freeformType = lib.types.attrsOf lib.types.anything;
+                        options.enable = lib.mkOption {
+                          type = lib.types.bool;
+                          default = true;
+                        };
+                      });
+                    };
                   };
                 };
-              };
-              config.age.secrets.collision-a.enable = otherEnable;
-            })
-          ];
+                config.age.secrets.collision-a =
+                  {enable = otherEnable;}
+                  // lib.optionalAttrs (!otherIsHelper) {
+                    path = otherPath;
+                    symlink = otherSymlink;
+                  };
+              })
+            ];
         }).config.assertions;
       collisionAssertions = args:
         builtins.filter (a: lib.hasInfix "collides with enabled agenix secret" a.message) (evalTmpCollision args);
@@ -804,6 +813,33 @@ nix-manager-core.lib.mkManagerOutputs {
         && (builtins.all (a: a.assertion) (collisionAssertions {
           otherPath = "/run/secret-manager/nexus/token.tmp";
           otherEnable = false;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/sub/../token.tmp";
+          otherIsHelper = false;
+          otherSymlink = false;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/sub/../token.tmp";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          otherPath = "/run/secret-manager/nexus/token.tmp";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && (builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/run/secret-manager/nexus/token.tmp";
+          otherPath = "/run/secret-manager/nexus/token";
+          otherIsHelper = false;
+          otherSymlink = true;
+        }))
+        && !(builtins.all (a: a.assertion) (collisionAssertions {
+          helperPath = "/run/secret-manager/nexus/token.tmp";
+          otherPath = "/run/secret-manager/nexus/token";
+          otherIsHelper = false;
+          otherSymlink = false;
         }));
     in
       assert evaluated.age.secrets.custom-string-gen.generator
