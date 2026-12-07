@@ -783,10 +783,11 @@
       inherit secretName tmpfilesName module;
     };
 
-  # Pure path-only systemd `LoadCredential` / `%d/<name>` binding helper.
-  #
-  # Never accepts secret content and rejects Nix store paths so credentials are
-  # only ever bound from runtime secret files (e.g. `config.age.secrets.<name>.path`).
+  # Bind one runtime secret file through systemd `LoadCredential` / `%d/<name>`
+  # in flakes that only need secret-manager. This accepts neither secret bytes
+  # nor store-backed paths. Use nix-provenance.lib.credentials for unit
+  # ownership checks, OAuth/materialization ordering, multiple credentials,
+  # or public credential manifests.
   mkCredentialBinding = {
     name,
     path,
@@ -794,6 +795,7 @@
   }: let
     validName =
       builtins.isString name
+      && !(builtins.hasContext name)
       && name != ""
       && builtins.stringLength name <= 255
       && name != "."
@@ -801,7 +803,8 @@
       && builtins.match "[A-Za-z0-9._-]+" name != null;
     pathStr = toString path;
     validPath =
-      isCanonicalAbsPath pathStr
+      !(builtins.hasContext pathStr)
+      && isCanonicalAbsPath pathStr
       && builtins.match "[^[:cntrl:][:space:]\\\\]+" pathStr != null
       && pathStr != builtins.storeDir
       && !(lib.hasPrefix "${builtins.storeDir}/" pathStr);
@@ -811,9 +814,9 @@
     runtimePath = "\${CREDENTIALS_DIRECTORY}/${name}";
   in
     assert lib.assertMsg validName
-    "secret-manager.lib.mkCredentialBinding: credential name must match [A-Za-z0-9._-]+, be at most 255 bytes, and not be `.` or `..`";
+    "secret-manager.lib.mkCredentialBinding: credential name must match [A-Za-z0-9._-]+, be at most 255 bytes, not be `.` or `..`, and must not carry Nix string context";
     assert lib.assertMsg validPath
-    "secret-manager.lib.mkCredentialBinding: path `${pathStr}` must be an absolute runtime path (not in ${builtins.storeDir})"; {
+    "secret-manager.lib.mkCredentialBinding: path `${pathStr}` must be an absolute runtime path outside ${builtins.storeDir} and must not carry Nix string context"; {
       inherit name loadCredential unitPath runtimePath;
       sourcePath = pathStr;
       serviceConfig = {

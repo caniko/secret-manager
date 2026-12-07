@@ -15,8 +15,14 @@ and its executable is `secret-manager`. Rust 1.88 or newer is required.
 
 ```toml
 [dependencies]
-secret-manager = { package = "caniko-secret-manager", version = "0.4.4" }
+secret-manager = { package = "caniko-secret-manager", version = "0.8.0" }
 ```
+
+`secret-manager` manages encrypted secret sources and delivers them to runtime
+files and external secret slots. Its independent sibling `nix-provenance`
+handles identity, authentication, and account and service reconciliation.
+Consumers own the store and compose the two at runtime. See the
+[ownership boundary](docs/src/concepts/ownership-boundary.md).
 
 See the [library guide](docs/src/reference/library.md) for the API and the
 [changelog](CHANGELOG.md) for migration details.

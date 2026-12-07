@@ -24,6 +24,19 @@
 - Deprecated consumer-named `canPersonalPcEnv` and `sharedPersonalPcEnv` root
   properties in `pkl/SecretRegistry.pkl` in favor of generic `scopes`, and
   stopped synthesizing them automatically during Nix/JSON exports.
+- `rauthy-env` requires an explicit `<SECRET_PATH>`. It is a legacy initial
+  env-file bootstrap helper (on supported Rauthy versions, prefer
+  `nix-provenance`'s generated provisioning API key and keep server-secret
+  setup separate; existing databases restore or edit their matching env file
+  rather than regenerating `ENC_KEYS`).
+- Documented the handoff to `nix-provenance`, including the single-writer rule
+  for GitHub GPG keys.
+
+### Fixed
+
+- `gerrit-cookies` names the input file when it contains no valid cookie lines.
+- `mkCredentialBinding` rejects `name` and `path` values carrying Nix string
+  context, even when they look like ordinary runtime identifiers or paths.
 
 ## [0.8.0] - 2026-11-27
 

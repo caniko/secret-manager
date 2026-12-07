@@ -188,7 +188,7 @@ or token. If rekey fails after encryption, keep the encrypted source and retry
 
 ### `gpg publish` — Account signing keys
 
-Register an existing armored public key on authenticated forge accounts:
+Publish an existing armored public signing key to selected forge accounts:
 
 ```sh
 secret-manager gpg publish nomad.asc --codefloe --github --codeberg
@@ -218,6 +218,10 @@ fingerprint matches the one derived from the API's public-key packets. It
 tries every destination even after a failure and exits nonzero for incomplete
 publication. After a failed POST, it reads back registration before reporting
 failure.
+
+Publication never deletes keys. Assign one writer per GitHub account's GPG
+key set: do not run `gpg publish` against an account whose GPG keys are managed
+by a declarative reconciler such as `nix-provenance`'s `homeModules.github`.
 
 Output distinguishes registration, signing capability, email verification, and
 Forgejo key-ownership verification. Upload does not complete Forgejo's
@@ -468,12 +472,16 @@ print the public key.
 secret-manager wg-keygen <SECRET.age>
 ```
 
-### `rauthy-env` — Rauthy bootstrap
+### `rauthy-env` — Legacy Rauthy env-file bootstrap
 
-Bootstrap the Rauthy env-file secret end to end.
+Write an initial legacy agenix environment file for a Rauthy deployment. Pass
+the destination explicitly. On supported Rauthy versions, prefer
+`nix-provenance`'s generated provisioning API key and keep server-secret setup
+separate. For an existing database, restore or edit the matching env file
+instead of regenerating `ENC_KEYS`.
 
 ```sh
-secret-manager rauthy-env [SECRET.age]
+secret-manager rauthy-env <SECRET_PATH>
 ```
 
 ### `gerrit-cookies` — Gerrit cookies

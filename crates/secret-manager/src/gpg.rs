@@ -14,7 +14,10 @@ const MAX_KEY_BYTES: usize = 1024 * 1024;
 
 #[derive(Subcommand)]
 pub enum GpgCmd {
-    /// Publish one armored public key to the selected forge accounts.
+    /// Publish one existing armored public signing key to the selected forges.
+    ///
+    /// Do not also manage the same GitHub account's GPG keys with a declarative
+    /// reconciler such as nix-provenance's homeModules.github.
     Publish(PublishArgs),
 }
 
