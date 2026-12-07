@@ -13,12 +13,19 @@ Requires `wg` (WireGuard tools) on `PATH`.
 
 ### Rauthy env-file bootstrap
 
-The `rauthy-env` command bootstraps a complete Rauthy OIDC provider
-environment file:
+`rauthy-env` is a legacy helper for initial env-file bootstrap when a Rauthy
+deployment uses an agenix environment file. On supported Rauthy versions, prefer
+`nix-provenance`'s generated provisioning API key instead of a static
+`BOOTSTRAP_API_KEY_SECRET` and keep server encryption/cluster secret setup
+separate. Pass the destination explicitly:
 
 ```sh
-secret-manager rauthy-env age/secrets/hosts/thething/rauthy-env.age
+secret-manager rauthy-env age/secrets/rauthy-env.age
 ```
+
+For an existing database, restore or edit the matching env file instead of
+regenerating it with `--force`: replacing `ENC_KEYS` breaks decryption of
+persisted signing keys and OIDC client secrets.
 
 This generates:
 

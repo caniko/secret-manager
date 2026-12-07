@@ -78,8 +78,13 @@ enum Command {
         secret_path: String,
     },
 
-    /// Bootstrap the Rauthy env-file secret end to end.
-    #[command(name = "rauthy-env")]
+    /// Bootstrap an initial legacy Rauthy agenix env file.
+    ///
+    /// Legacy only. On supported Rauthy versions, prefer nix-provenance's
+    /// generated provisioning API key and keep server-secret setup separate.
+    /// For an existing database, restore or edit the matching env file instead
+    /// of regenerating `ENC_KEYS`.
+    #[command(name = "rauthy-env", arg_required_else_help = true)]
     RauthyEnv(legacy::RauthyEnvArgs),
 
     /// Encrypt a Gerrit `.gitcookies` payload into an agenix secret.
@@ -241,5 +246,45 @@ mod tests {
         );
         assert!(args.rotate && args.raw && args.no_rekey);
         assert_eq!(args.expires.as_deref(), Some("never"));
+    }
+
+    #[test]
+    fn rauthy_env_requires_a_secret_path() {
+        assert!(Cli::try_parse_from(["secret-manager", "rauthy-env"]).is_err());
+        let Err(error) = Cli::try_parse_from(["secret-manager", "rauthy-env", "--no-rekey"]) else {
+            panic!("rauthy-env accepted a missing secret path");
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(error.to_string().contains("<SECRET_PATH>"));
+    }
+
+    #[test]
+    fn rauthy_env_accepts_an_explicit_secret_path() {
+        let path = "age/secrets/rauthy-env.age";
+        let cli = Cli::try_parse_from(["secret-manager", "rauthy-env", path]).unwrap();
+        let Command::RauthyEnv(args) = cli.command else {
+            panic!("expected rauthy-env");
+        };
+        assert_eq!(args.secret_path, path);
+    }
+
+    #[test]
+    fn gerrit_cookies_reports_the_empty_input_file() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        let input_file = input.path().to_str().unwrap();
+        let error = legacy::gerrit_cookies(&legacy::GerritCookiesArgs {
+            input_file: input_file.to_owned(),
+            secret_path: "age/secrets/gerrit-cookies.age".to_owned(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "no cookie lines found in {input_file} (expected 7 comma- or tab-separated fields per line)"
+            )
+        );
     }
 }

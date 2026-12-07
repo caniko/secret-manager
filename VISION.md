@@ -38,38 +38,28 @@ nothing states which declarations produced which ciphertext.
 
 ## Scope
 
-- Generating agenix secret modules for home-manager profiles, NixOS hosts, and
-  Forgejo Actions runners.
-- Managing `.age` files in a Nix store repository, including import and rotation.
-- Sync targets for Forgejo, Codefloe, and GitHub Actions, including repository
-  variables and pruning.
-- Importing selected Bitwarden fields through `rbw`.
-- WireGuard key generation.
-- GitHub App lifecycle: `enroll`, `import`, `installation`, `publish`, and
-  `verify`, with ownership, permission, and repository-scope checks before the
-  PEM and public identity reach Actions slots.
-- Publishing public GPG signing keys to forge accounts.
-- A Pkl secret registry with `registry check`/`export`.
+- Manage the `age/secrets/` layout, metadata, value-free inventory, and Pkl
+  schemas for consumer declarations, including rotation and account sources.
+- Acquire, verify, encrypt, and rotate store-backed credentials. This includes
+  protected Bitwarden reads via `rbw`, stdin imports, WireGuard keys, Claude
+  tokens, GitHub credentials, and release-signing keys.
+- Generate agenix and agenix-rekey declarations for NixOS, Home Manager, and
+  runners. Bind individual runtime files into systemd without handling login.
+- Deliver declared forge Actions secrets and variables and encrypted
+  Kubernetes Secrets with `sync`, and forge Actions secrets with `push`.
+  Publish existing armored public GPG keys on demand without requiring a
+  secret store or reconciling account state.
 
 ## Non-goals
 
-- It does not replace agenix; it generates modules and drives agenix-managed
-  ciphertext.
-- It does not keep a secrets server or vault of its own. Bitwarden is reached
-  through `rbw` as an import source, not as a runtime store.
+- Do not replace agenix or run a secrets server. Bitwarden is an import source,
+  not a runtime store.
+- Do not implement IdPs, OAuth refresh or session handling, runtime launchers,
+  desktop `rbw` lifecycle, or continuous forge account reconciliation.
+  `nix-provenance` owns those concerns and does not depend on this engine.
+- Do not embed fleet paths, recipients, or orchestration. Consumers such as
+  Canix and cooperating flakes supply those and, when needed, compose both
+  engines through runtime files, stdin, or private pipes.
 
-## Direction
-
-The checked-out `feat/github-app-lifecycle` branch is the current work:
-repository-scoped GitHub App enrollment and publication, resumable encrypted
-imports, and hardened credential helpers. The 0.3.0 release moved the library to
-published `nix-manager-core` and `nix-pklx` dependencies and kept Rust 1.88 as
-the minimum compiler.
-
-## Place in the fleet
-
-Canix consumes secret-manager as a flake input and as the engine behind its
-`secret` command family, with the CLI and library documented in canix's CLI
-product notes. Canix home profiles reference generated secret environment
-modules for `can` and `dejana`, and the store layout it operates on is the
-canix `age/` tree.
+See the [ownership boundary](docs/src/concepts/ownership-boundary.md) for the
+handoffs and shared-surface rules.

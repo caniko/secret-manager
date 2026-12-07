@@ -10,10 +10,18 @@ use std::process::{Command, Stdio};
 use crate::io::TempDir;
 use nix_manager_core::exec;
 
+/// Legacy initial env-file bootstrap for Rauthy deployments that use an agenix
+/// environment file (writes `ENC_KEYS`, cluster secrets, bootstrap admin hash,
+/// and `BOOTSTRAP_API_KEY_SECRET`).
+///
+/// On supported Rauthy versions, prefer nix-provenance's generated provisioning
+/// API key over a static `BOOTSTRAP_API_KEY_SECRET` and keep server-secret
+/// setup separate. Do not regenerate an existing database's env file: replacing
+/// `ENC_KEYS` breaks decryption of persisted signing keys and OIDC client
+/// secrets.
 #[derive(Args)]
 pub struct RauthyEnvArgs {
-    /// Path to the agenix-tracked .age file
-    #[arg(default_value = "age/secrets/hosts/thething/rauthy-env.age")]
+    /// Path to the agenix-tracked .age file to write.
     pub secret_path: String,
 
     /// Encryption key id (becomes ENC_KEY_ACTIVE; must match
@@ -25,7 +33,8 @@ pub struct RauthyEnvArgs {
     #[arg(long)]
     pub no_rekey: bool,
 
-    /// Replace the secret if it already exists.
+    /// Overwrite an existing secret file with fresh keys (safe only before a
+    /// database is initialized; breaks decryption of existing DB data).
     #[arg(long)]
     pub force: bool,
 }
@@ -120,7 +129,8 @@ pub fn gerrit_cookies(args: &GerritCookiesArgs) -> Result<()> {
 
     if cookie_lines.is_empty() {
         return Err(anyhow!(
-            "no cookie lines found on stdin (expected 7 comma- or tab-separated fields per line)"
+            "no cookie lines found in {} (expected 7 comma- or tab-separated fields per line)",
+            args.input_file
         ));
     }
 
@@ -190,7 +200,8 @@ pub fn rauthy_env(args: &RauthyEnvArgs) -> Result<()> {
     if secret_exists && !args.force {
         return Err(anyhow!(
             "secret already exists at {secret_path}\n  \
-             pass --force to replace it (rotates ENC_KEYS + bootstrap admin password)"
+             for an existing Rauthy database, restore or edit the matching env file instead of regenerating ENC_KEYS;\n  \
+             pass --force only to overwrite an uninitialized bootstrap file with fresh keys"
         ));
     }
 

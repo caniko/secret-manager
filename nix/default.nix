@@ -566,6 +566,21 @@ nix-manager-core.lib.mkManagerOutputs {
           name = "bad-store-root";
           path = builtins.storeDir;
         })).success;
+      credContextBlocked = let
+        fixture = builtins.toFile "secret-manager-credential-context-fixture" "";
+        ctx = builtins.getContext fixture;
+        path = builtins.appendContext "/run/demo/token" ctx;
+        name = builtins.appendContext "bad-context" ctx;
+      in
+        assert builtins.hasContext path && builtins.hasContext name;
+          !(builtins.tryEval (secretLib.mkCredentialBinding {
+            name = "bad-context";
+            inherit path;
+          })).success
+          && !(builtins.tryEval (secretLib.mkCredentialBinding {
+            inherit name;
+            path = "/run/demo/token";
+          })).success;
       credDotNameBlocked =
         !(builtins.tryEval (secretLib.mkCredentialBinding {
           name = "..";
@@ -1040,6 +1055,7 @@ nix-manager-core.lib.mkManagerOutputs {
       assert tmpfilesGlobDirBlocked;
       assert nullGroupManagedDirBlocked;
       assert credStoreRootBlocked;
+      assert credContextBlocked;
       assert credDotNameBlocked;
       assert credLongNameBlocked;
       assert credUnsafeUnitCharsBlocked;
