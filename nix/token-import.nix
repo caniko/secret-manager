@@ -5,7 +5,9 @@
 # so secret bytes (including arbitrary binary / NUL bytes under `--raw`) cross
 # only stdin -> zeroized memory -> `agenix-stream-encryptor` -> `0600` ciphertext
 # under the shared store write lock, never Nix evaluation, argv, temp files, or logs.
-{defaultSecretManager ? null}: {
+{
+  defaultSecretManager ? null,
+}: {
   pkgs,
   encryptor ? null,
   agenixRekey ? null,
