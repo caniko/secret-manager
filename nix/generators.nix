@@ -166,7 +166,7 @@
       ...
     }: ''
       builtin printf '%s\n%s\n' "$password" "$password" \
-        | ${pkgs.minisign}/bin/minisign -G -p "$tmp/key.pub" -s "$tmp/key" >/dev/null || exit 1
+        | ${pkgs.minisign}/bin/minisign -G ${lib.optionalString (lib.versionAtLeast pkgs.minisign.version "2.0") "-E "}-p "$tmp/key.pub" -s "$tmp/key" >/dev/null || exit 1
       ${pkgs.coreutils}/bin/install -m 0644 "$tmp/key.pub" \
         ${lib.escapeShellArg (lib.removeSuffix ".age" file + ".pub")} || exit 1
       ${pkgs.coreutils}/bin/cat "$tmp/key" || exit 1
