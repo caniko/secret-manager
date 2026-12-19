@@ -928,11 +928,11 @@
       age.secrets =
         builtins.listToAttrs
         (map (entry:
-          lib.nameValuePair entry.secretName {
-            rekeyFile = entry.source;
-            inherit mode;
-          })
-        entries);
+            lib.nameValuePair entry.secretName {
+              rekeyFile = entry.source;
+              inherit mode;
+            })
+          entries);
 
       systemd.tmpfiles.settings."10-secret-manager-forgejo-runner-file-env" =
         builtins.listToAttrs
